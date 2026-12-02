@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.1](https://github.com/danielclasen/samplez/compare/v0.28.0...v0.28.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **deps:** update pin-project-lite to 0.2.19 ([#206](https://github.com/danielclasen/samplez/issues/206)) ([30f8d19](https://github.com/danielclasen/samplez/commit/30f8d1936971fa294d77acca5e426133db2e9761))
+
 ## [0.28.0](https://github.com/danielclasen/samplez/compare/v0.27.0...v0.28.0) (2026-11-24)
 
 
