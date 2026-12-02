@@ -1,2 +1,3 @@
 # crates.io releases under 14 days old that Cargo.lock may add, one per
 # line: <name> <version> <reason>. Each entry is reviewed like code.
+pin-project-lite 0.2.19 every 0.2.x release before it is yanked, and cargo-deny rejects a yanked crate
