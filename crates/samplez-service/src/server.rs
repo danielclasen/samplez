@@ -13,6 +13,7 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::serve::ListenerExt;
 use axum::{Extension, Router, middleware};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -418,9 +419,26 @@ impl Socket {
 
     fn serve(self, router: Router) -> BoxFuture<'static, io::Result<()>> {
         match self {
-            Socket::Plain(l) => Box::pin(axum::serve(l, router).into_future()),
+            Socket::Plain(l) => Box::pin(axum::serve(plain(l), router).into_future()),
             Socket::Tls(l) => Box::pin(axum::serve(l, router).into_future()),
         }
+    }
+}
+
+/// Sets `TCP_NODELAY` on each accepted connection, as the TLS listener
+/// does, so a small write such as a WebSocket delta is not held back by
+/// Nagle's algorithm.
+fn plain(
+    l: TcpListener,
+) -> impl axum::serve::Listener<Io = tokio::net::TcpStream, Addr = SocketAddr> {
+    l.tap_io(|tcp| nodelay(tcp))
+}
+
+/// Sets `TCP_NODELAY` on an accepted connection: a small answer goes out at
+/// once rather than wait for the ACK of the one before.
+pub(crate) fn nodelay(tcp: &tokio::net::TcpStream) {
+    if let Err(e) = tcp.set_nodelay(true) {
+        tracing::debug!(addr = ?tcp.peer_addr().ok(), error = %e, "TCP_NODELAY not set");
     }
 }
 
@@ -597,5 +615,19 @@ struct Serving(Ops);
 impl Drop for Serving {
     fn drop(&mut self) {
         self.0.set_api_serving(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_plain_listener_sets_tcp_nodelay() {
+        let mut listener = plain(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = axum::serve::Listener::local_addr(&listener).unwrap();
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = axum::serve::Listener::accept(&mut listener).await;
+        assert!(accepted.nodelay().unwrap());
     }
 }
