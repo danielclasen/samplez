@@ -630,11 +630,7 @@ async fn accept_loop(
             .await
             .expect("the semaphore is never closed");
         let (stream, addr) = axum::serve::Listener::accept(&mut tcp).await;
-        // A small answer goes out at once rather than wait for the ACK of
-        // the one before.
-        if let Err(e) = stream.set_nodelay(true) {
-            tracing::debug!(%addr, error = %e, "TCP_NODELAY not set");
-        }
+        crate::server::nodelay(&stream);
         let acceptor = TlsAcceptor::from(config.read().expect("config lock poisoned").clone());
         let tx = tx.clone();
         tokio::spawn(async move {

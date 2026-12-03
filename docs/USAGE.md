@@ -575,7 +575,9 @@ machine, ops and NMOS listeners with TLS on each, the auth modes `none`,
 `token`, `proxy` and `oidc` (OpenID Connect sign-in in the service), the
 OpenAPI document and WebSocket send queues. A product passes its
 replicated state, its `/api/v1` router, its UI router, its WebSocket
-handler and its NMOS router to `Service`, then binds and serves it. The
+handler and its NMOS router to `Service`, then binds and serves it. Each
+connection on a listener, with TLS or without, has `TCP_NODELAY` set, so
+a small write such as a WebSocket delta goes out at once. The
 auth middleware tells a write by its HTTP method and refuses viewers every
 method but `GET`, `HEAD` and `OPTIONS`; a product checks the role itself,
 with `Connect::require_operator`, before it applies a command received
