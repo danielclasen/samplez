@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.2](https://github.com/danielclasen/samplez/compare/v0.28.1...v0.28.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **service:** set TCP_NODELAY on plain listener connections ([#208](https://github.com/danielclasen/samplez/issues/208)) ([13224f0](https://github.com/danielclasen/samplez/commit/13224f028cecad4ad24a72dfcf13e3c75e6948d6))
+
 ## [0.28.1](https://github.com/danielclasen/samplez/compare/v0.28.0...v0.28.1) (2026-12-02)
 
 
