@@ -2,3 +2,6 @@
 # line: <name> <version> <reason>. Each entry is reviewed like code.
 pin-project-lite 0.2.19 every 0.2.x release before it is yanked, and cargo-deny rejects a yanked crate
 serde_json 1.0.157 fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 in 1.0.154, which cargo-deny rejects
+serde 1.0.230 1.0.229 is yanked, and cargo-deny rejects a yanked crate
+serde_core 1.0.230 1.0.229 is yanked, and cargo-deny rejects a yanked crate
+serde_derive 1.0.230 1.0.229 is yanked, and cargo-deny rejects a yanked crate
