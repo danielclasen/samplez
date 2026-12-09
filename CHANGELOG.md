@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.4](https://github.com/danielclasen/samplez/compare/v0.28.3...v0.28.4) (2026-12-09)
+
+
+### Bug Fixes
+
+* **deps:** update serde to 1.0.230 ([#212](https://github.com/danielclasen/samplez/issues/212)) ([0873c27](https://github.com/danielclasen/samplez/commit/0873c27f4d25907d952970e3383224fbd7c0d271))
+
 ## [0.28.3](https://github.com/danielclasen/samplez/compare/v0.28.2...v0.28.3) (2026-12-08)
 
 
