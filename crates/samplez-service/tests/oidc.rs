@@ -354,7 +354,7 @@ async fn the_session_lifetime_is_configured() {
     let api = oidc_service(oidc_config(&p, json!({ "sessionTtl": "90m" })))
         .routers()
         .api;
-    let (_, headers) = sign_in(&api, &p, "/", p.claims(&[])).await;
+    let (_, headers) = sign_in(&api, &p, "/", p.claims(&["faderz-operator"])).await;
     let session = set_cookie(&headers, "samplez_session").unwrap();
     assert!(session.contains("Max-Age=5400;"), "{session}");
 }
@@ -367,7 +367,10 @@ async fn the_callback_wants_its_own_sign_in() {
 
     let (_, headers, _) = send(&api, start()).await;
     let login = pair(set_cookie(&headers, "samplez_login").unwrap());
-    let (code, q) = p.authorize(headers[header::LOCATION].to_str().unwrap(), p.claims(&[]));
+    let (code, q) = p.authorize(
+        headers[header::LOCATION].to_str().unwrap(),
+        p.claims(&["faderz-operator"]),
+    );
     let callback = |state: &str| format!("/api/v1/login/callback?code={code}&state={state}");
 
     let no_cookie = send(&api, public(get_req(&callback(&q["state"])))).await;
@@ -390,7 +393,10 @@ async fn the_callback_wants_its_own_sign_in() {
     // Another sign-in's state with this one's cookie: the code is bound
     // to the other's verifier, which the provider checks.
     let (_, h2, _) = send(&api, start()).await;
-    let (code2, q2) = p.authorize(h2[header::LOCATION].to_str().unwrap(), p.claims(&[]));
+    let (code2, q2) = p.authorize(
+        h2[header::LOCATION].to_str().unwrap(),
+        p.claims(&["faderz-operator"]),
+    );
     let mixed = public(get_req(&format!(
         "/api/v1/login/callback?code={code2}&state={}",
         q["state"]
@@ -402,7 +408,10 @@ async fn the_callback_wants_its_own_sign_in() {
     let off_host = host(start(), "evil.example");
     assert_eq!(status(&api, off_host).await, StatusCode::FORBIDDEN);
     let (_, h, _) = send(&api, public(get_req("/api/v1/login?return=//evil.example"))).await;
-    let (code3, q3) = p.authorize(h[header::LOCATION].to_str().unwrap(), p.claims(&[]));
+    let (code3, q3) = p.authorize(
+        h[header::LOCATION].to_str().unwrap(),
+        p.claims(&["faderz-operator"]),
+    );
     let back = public(get_req(&format!(
         "/api/v1/login/callback?code={code3}&state={}",
         q3["state"]
@@ -443,7 +452,7 @@ async fn an_id_token_for_another_nonce_audience_or_issuer_is_refused() {
 #[tokio::test]
 async fn roles_come_from_the_role_claim() {
     let p = provider(true).await;
-    let api = oidc_service(oidc_config(
+    let no_viewers = oidc_service(oidc_config(
         &p,
         json!({ "roleClaim": "realm_access.roles" }),
     ))
@@ -451,8 +460,22 @@ async fn roles_come_from_the_role_claim() {
     .api;
     let mut claims = p.claims(&["faderz-operator"]);
     claims["realm_access"] = json!({ "roles": ["offline_access"] });
+    let (st, headers) = sign_in(&no_viewers, &p, "/", claims.clone()).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "no viewer role: operators only");
+    assert!(set_cookie(&headers, "samplez_session").is_none());
+
+    let api = oidc_service(oidc_config(
+        &p,
+        json!({ "roleClaim": "realm_access.roles", "viewerRole": ["org-a", "offline_access"] }),
+    ))
+    .routers()
+    .api;
     let (st, headers) = sign_in(&api, &p, "/", claims).await;
-    assert_eq!(st, StatusCode::SEE_OTHER, "no operator role: a viewer");
+    assert_eq!(
+        st,
+        StatusCode::SEE_OTHER,
+        "a viewer role of the list: a viewer"
+    );
     let cookie = pair(set_cookie(&headers, "samplez_session").unwrap());
     let with =
         |req: axum::http::request::Builder| public(req).header(header::COOKIE, cookie.clone());
@@ -654,7 +677,36 @@ fn oidc_config_rules() {
     assert_eq!(parsed.auth.mode, AuthMode::Oidc);
     let o = parsed.auth.oidc.unwrap();
     assert_eq!(o.role_claim, "groups");
-    assert!(o.viewer_role.is_none() && o.client_secret.is_none() && o.scopes.is_empty());
+    assert!(o.viewer_role.is_empty() && o.client_secret.is_none() && o.scopes.is_empty());
+    assert_eq!(
+        o.operator_role,
+        ["faderz-operator"],
+        "one string is a list of one"
+    );
+    let mut lists = base();
+    lists["auth"]["oidc"]["operatorRole"] = json!(["org-a-operators", "org-b-operators"]);
+    lists["auth"]["oidc"]["viewerRole"] = json!(["org-a", "org-b", "org-c"]);
+    assert!(rules(lists.clone()).is_ok());
+    let o = serde_json::from_value::<ServiceConfig>(lists)
+        .unwrap()
+        .auth
+        .oidc
+        .unwrap();
+    assert_eq!(o.operator_role, ["org-a-operators", "org-b-operators"]);
+    assert_eq!(o.viewer_role, ["org-a", "org-b", "org-c"]);
+    for (key, value) in [
+        ("operatorRole", json!([])),
+        ("operatorRole", json!("")),
+        ("operatorRole", json!(["org-a", ""])),
+        ("viewerRole", json!(["org-a", ""])),
+    ] {
+        let mut c = base();
+        c["auth"]["oidc"][key] = value.clone();
+        let e = rules(c)
+            .err()
+            .unwrap_or_else(|| panic!("{key} {value} accepted"));
+        assert!(e.to_string().contains(key), "{e}");
+    }
 
     assert!(
         rules(json!({ "auth": { "mode": "oidc" } })).is_err(),
@@ -706,7 +758,7 @@ async fn a_confidential_client_sends_its_secret() {
     let api = oidc_service(oidc_config(&p, json!({ "clientSecret": { "file": file } })))
         .routers()
         .api;
-    let (st, _) = sign_in(&api, &p, "/", p.claims(&[])).await;
+    let (st, _) = sign_in(&api, &p, "/", p.claims(&["faderz-operator"])).await;
     assert_eq!(st, StatusCode::SEE_OTHER);
     assert_eq!(p.redemptions.lock().unwrap()[0]["client_secret"], "s3cret");
 }

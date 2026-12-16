@@ -181,13 +181,16 @@ pub struct OidcConfig {
     /// Requested in addition to `openid`.
     #[serde(default)]
     pub scopes: Vec<String>,
-    /// The claim value that makes a user an operator. A value matches
-    /// with or without a leading `/`, as group paths are written.
-    pub operator_role: String,
-    /// When set, a user without the operator role needs this one to sign
-    /// in, as a viewer, and is refused otherwise. When absent, every user
-    /// the provider signs in without the operator role is a viewer.
-    pub viewer_role: Option<String>,
+    /// The claim values that make a user an operator: a list, or one
+    /// string. A value matches with or without a leading `/`, as group
+    /// paths are written.
+    #[serde(deserialize_with = "one_or_many")]
+    pub operator_role: Vec<String>,
+    /// The claim values that let a user without an operator role sign in,
+    /// as a viewer: a list, or one string. A user with none of either is
+    /// refused, so with no viewer role only operators sign in.
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub viewer_role: Vec<String>,
     /// The clients an access token sent as a bearer may have been issued
     /// to: its `azp` has to name one of them. The client id when empty.
     #[serde(default)]
@@ -216,6 +219,20 @@ pub struct OidcConfig {
 pub enum Ttl {
     Seconds(u64),
     Text(String),
+}
+
+/// A list of strings, written as a list or as one string.
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(v) => v,
+    })
 }
 
 fn default_role_claim() -> String {
