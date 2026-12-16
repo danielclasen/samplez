@@ -545,11 +545,16 @@ impl Oidc {
         if config.client_id.is_empty() {
             return Err(bad("clientId", "empty".into()));
         }
-        if config.operator_role.is_empty() || config.operator_role.iter().any(String::is_empty) {
+        if config.operator_role.is_empty() {
             return Err(bad("operatorRole", "empty".into()));
         }
-        if config.viewer_role.iter().any(String::is_empty) {
-            return Err(bad("viewerRole", "holds an empty role".into()));
+        for (key, roles) in [
+            ("operatorRole", &config.operator_role),
+            ("viewerRole", &config.viewer_role),
+        ] {
+            if roles.iter().any(String::is_empty) {
+                return Err(bad(key, "holds an empty role".into()));
+            }
         }
         let session_ttl = match &config.session_ttl {
             Some(t) => parse_ttl(t).map_err(|e| bad("sessionTtl", e))?,

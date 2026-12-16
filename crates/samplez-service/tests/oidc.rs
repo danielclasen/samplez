@@ -694,18 +694,32 @@ fn oidc_config_rules() {
         .unwrap();
     assert_eq!(o.operator_role, ["org-a-operators", "org-b-operators"]);
     assert_eq!(o.viewer_role, ["org-a", "org-b", "org-c"]);
-    for (key, value) in [
-        ("operatorRole", json!([])),
-        ("operatorRole", json!("")),
-        ("operatorRole", json!(["org-a", ""])),
-        ("viewerRole", json!(["org-a", ""])),
+    for (key, value, why) in [
+        ("operatorRole", json!([]), "empty"),
+        ("operatorRole", json!(""), "holds an empty role"),
+        ("operatorRole", json!(["org-a", ""]), "holds an empty role"),
+        ("viewerRole", json!(""), "holds an empty role"),
+        ("viewerRole", json!(["org-a", ""]), "holds an empty role"),
     ] {
         let mut c = base();
         c["auth"]["oidc"][key] = value.clone();
         let e = rules(c)
             .err()
             .unwrap_or_else(|| panic!("{key} {value} accepted"));
-        assert!(e.to_string().contains(key), "{e}");
+        assert_eq!(e.to_string(), format!("auth.oidc.{key}: {why}"), "{value}");
+    }
+    for key in ["operatorRole", "viewerRole"] {
+        for value in [json!(null), json!(7), json!(["org-a", 7])] {
+            let mut c = base();
+            c["auth"]["oidc"][key] = value.clone();
+            let e = serde_json::from_value::<ServiceConfig>(c)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.starts_with(&format!("auth.oidc.{key}: a string or a list of strings")),
+                "{value}: {e}"
+            );
+        }
     }
 
     assert!(
