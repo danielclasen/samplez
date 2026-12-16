@@ -294,22 +294,23 @@ pub fn claim_values<'a>(claims: &'a Value, name: &str) -> Vec<&'a str> {
     }
 }
 
-/// The role `values` grant: operator with `operator`; else viewer with
-/// `viewer`, or with any values when no `viewer` is configured; else none.
-/// A value matches with or without a leading `/`.
-pub fn role(values: &[&str], operator: &str, viewer: Option<&str>) -> Option<Role> {
-    let has = |want: &str| {
-        values
-            .iter()
-            .any(|v| *v == want || v.strip_prefix('/') == Some(want))
+/// The role `values` grant: operator with any of `operator`; else viewer
+/// with any of `viewer`; else none. A value matches with or without a
+/// leading `/`.
+pub fn role(values: &[&str], operator: &[String], viewer: &[String]) -> Option<Role> {
+    let has = |wants: &[String]| {
+        wants.iter().any(|want| {
+            values
+                .iter()
+                .any(|v| v == want || v.strip_prefix('/') == Some(want))
+        })
     };
     if has(operator) {
         Some(Role::Operator)
+    } else if has(viewer) {
+        Some(Role::Viewer)
     } else {
-        match viewer {
-            Some(v) if !has(v) => None,
-            _ => Some(Role::Viewer),
-        }
+        None
     }
 }
 
@@ -547,6 +548,14 @@ impl Oidc {
         if config.operator_role.is_empty() {
             return Err(bad("operatorRole", "empty".into()));
         }
+        for (key, roles) in [
+            ("operatorRole", &config.operator_role),
+            ("viewerRole", &config.viewer_role),
+        ] {
+            if roles.iter().any(String::is_empty) {
+                return Err(bad(key, "holds an empty role".into()));
+            }
+        }
         let session_ttl = match &config.session_ttl {
             Some(t) => parse_ttl(t).map_err(|e| bad("sessionTtl", e))?,
             None => DEFAULT_SESSION_TTL.as_secs(),
@@ -555,11 +564,6 @@ impl Oidc {
             [] => vec![config.client_id.clone()],
             given => given.to_vec(),
         };
-        if config.viewer_role.is_none() {
-            tracing::warn!(
-                "auth.oidc.viewerRole is not set: every user the provider signs in to this client is a viewer"
-            );
-        }
         // No redirect is followed: a token request sent on would carry the
         // code, the verifier and the client secret wherever it pointed.
         let http = reqwest::Client::builder()
@@ -749,7 +753,7 @@ impl Oidc {
         let c = &self.config;
         let values = claim_values(claims, &c.role_claim);
         Some(Identity {
-            role: role(&values, &c.operator_role, c.viewer_role.as_deref())?,
+            role: role(&values, &c.operator_role, &c.viewer_role)?,
             user: Some(user(claims)?),
             name: name(claims),
         })
@@ -1418,17 +1422,38 @@ mod tests {
         );
         assert!(claim_values(&c, "missing").is_empty());
 
-        let op = "faderz-operator";
-        assert_eq!(role(&["/faderz-operator"], op, None), Some(Role::Operator));
+        let list = |r: &[&str]| r.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let op = list(&["faderz-operator"]);
+        let v = list(&["v"]);
+        assert_eq!(role(&["/faderz-operator"], &op, &[]), Some(Role::Operator));
+        assert_eq!(role(&["faderz-operator"], &op, &v), Some(Role::Operator));
+        assert_eq!(role(&["v"], &op, &v), Some(Role::Viewer));
+        assert_eq!(role(&["/v"], &op, &v), Some(Role::Viewer));
+        assert_eq!(role(&["other"], &op, &v), None);
+        assert_eq!(role(&["faderz-operator-x"], &op, &v), None);
         assert_eq!(
-            role(&["faderz-operator"], op, Some("v")),
+            role(&["v"], &op, &list(&["/v"])),
+            None,
+            "only the value's `/` is dropped"
+        );
+    }
+
+    /// Any one role of a list grants it, and no viewer role admits nobody
+    /// without an operator role: an unset list never means every user.
+    #[test]
+    fn a_role_list_grants_by_any_entry_and_an_empty_one_by_none() {
+        let list = |r: &[&str]| r.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let ops = list(&["org-a-operators", "org-b-operators"]);
+        let viewers = list(&["org-a", "org-b", "org-c"]);
+        assert_eq!(
+            role(&["/org-b-operators"], &ops, &viewers),
             Some(Role::Operator)
         );
-        assert_eq!(role(&["other"], op, None), Some(Role::Viewer));
-        assert_eq!(role(&[], op, None), Some(Role::Viewer));
-        assert_eq!(role(&["v"], op, Some("v")), Some(Role::Viewer));
-        assert_eq!(role(&["other"], op, Some("v")), None);
-        assert_eq!(role(&["faderz-operator-x"], op, Some("v")), None);
+        assert_eq!(role(&["x", "org-c"], &ops, &viewers), Some(Role::Viewer));
+        assert_eq!(role(&["org-d"], &ops, &viewers), None);
+        assert_eq!(role(&["org-a-operators"], &ops, &[]), Some(Role::Operator));
+        assert_eq!(role(&["other"], &ops, &[]), None);
+        assert_eq!(role(&[], &ops, &[]), None);
     }
 
     /// The display name is `preferred_username`, else `name`, and never

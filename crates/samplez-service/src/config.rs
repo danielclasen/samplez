@@ -181,13 +181,19 @@ pub struct OidcConfig {
     /// Requested in addition to `openid`.
     #[serde(default)]
     pub scopes: Vec<String>,
-    /// The claim value that makes a user an operator. A value matches
-    /// with or without a leading `/`, as group paths are written.
-    pub operator_role: String,
-    /// When set, a user without the operator role needs this one to sign
-    /// in, as a viewer, and is refused otherwise. When absent, every user
-    /// the provider signs in without the operator role is a viewer.
-    pub viewer_role: Option<String>,
+    /// The claim values that make a user an operator: a list, or one
+    /// string. A value matches with or without a leading `/`, as group
+    /// paths are written. `null`, an empty list or an empty string is a
+    /// config error.
+    #[serde(deserialize_with = "operator_roles")]
+    pub operator_role: Vec<String>,
+    /// The claim values that let a user without an operator role sign in,
+    /// as a viewer: a list, or one string. A user with none of either is
+    /// refused, so with no viewer role only operators sign in. `null` or
+    /// an empty string is a config error. A session keeps the role it was
+    /// signed in with until it ends or `sessionKey` changes.
+    #[serde(default, deserialize_with = "viewer_roles")]
+    pub viewer_role: Vec<String>,
     /// The clients an access token sent as a bearer may have been issued
     /// to: its `azp` has to name one of them. The client id when empty.
     #[serde(default)]
@@ -216,6 +222,31 @@ pub struct OidcConfig {
 pub enum Ttl {
     Seconds(u64),
     Text(String),
+}
+
+/// `auth.oidc.<key>`: a list of strings, or one string.
+fn role_list<'de, D: serde::Deserializer<'de>>(d: D, key: &str) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    match OneOrMany::deserialize(d) {
+        Ok(OneOrMany::One(s)) => Ok(vec![s]),
+        Ok(OneOrMany::Many(v)) => Ok(v),
+        Err(_) => Err(serde::de::Error::custom(format!(
+            "auth.oidc.{key}: a string or a list of strings"
+        ))),
+    }
+}
+
+fn operator_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    role_list(d, "operatorRole")
+}
+
+fn viewer_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    role_list(d, "viewerRole")
 }
 
 fn default_role_claim() -> String {
