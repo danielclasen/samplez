@@ -51,8 +51,8 @@ ARG RUST_VERSION=1.96.0
 # RUSTUP_SHA256 is the sha256 of rustup-init at RUSTUP_VERSION, from
 # rustup-init.sha256 beside it; a version bump replaces both.
 # renovate: datasource=github-tags depName=rust-lang/rustup
-ARG RUSTUP_VERSION=1.29.0
-ARG RUSTUP_SHA256=4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10
+ARG RUSTUP_VERSION=1.29.4
+ARG RUSTUP_SHA256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
