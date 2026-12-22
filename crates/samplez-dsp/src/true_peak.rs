@@ -150,17 +150,27 @@ impl TruePeak {
     }
 }
 
+/// The four phase outputs at the last sample of `x`. The phases advance
+/// together, a tap at a time, and share no sum: each adds its own terms
+/// for `j` ascending, the order that fixes its bits.
+#[inline]
+fn phases(x: &[f32; TAPS]) -> [f32; 4] {
+    let mut acc = [0.0f32; 4];
+    for j in 0..TAPS {
+        for (a, h) in acc.iter_mut().zip(&COEFFICIENTS) {
+            *a += h[j] * x[HISTORY - j];
+        }
+    }
+    acc
+}
+
 /// The phase outputs at `w[HISTORY + n]` for every `n >= from`: the
 /// largest absolute value and whether one was NaN.
 pub(crate) fn peak_scalar(w: &[f32], from: usize) -> (f32, bool) {
     let mut peak = 0.0f32;
     let mut nan = false;
-    for n in HISTORY + from..w.len() {
-        for h in &COEFFICIENTS {
-            let mut acc = 0.0f32;
-            for (j, &c) in h.iter().enumerate() {
-                acc += c * w[n - j];
-            }
+    for x in w.array_windows().skip(from) {
+        for acc in phases(x) {
             let a = acc.abs();
             nan |= a.is_nan();
             if a > peak {
@@ -175,19 +185,13 @@ pub(crate) fn peak_scalar(w: &[f32], from: usize) -> (f32, bool) {
 /// of `out[n]` and the absolute values of its four phase outputs, each
 /// computed as [`peak_scalar`] computes it. The inputs must be finite.
 pub(crate) fn phase_peaks_scalar(w: &[f32], from: usize, out: &mut [f32]) {
-    for n in from..w.len() - HISTORY {
-        let mut peak = out[n];
-        for h in &COEFFICIENTS {
-            let mut acc = 0.0f32;
-            for (j, &c) in h.iter().enumerate() {
-                acc += c * w[HISTORY + n - j];
-            }
+    for (x, peak) in w.array_windows().zip(out).skip(from) {
+        for acc in phases(x) {
             let a = acc.abs();
-            if a > peak {
-                peak = a;
+            if a > *peak {
+                *peak = a;
             }
         }
-        out[n] = peak;
     }
 }
 
