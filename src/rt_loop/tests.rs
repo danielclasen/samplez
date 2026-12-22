@@ -1405,7 +1405,7 @@ fn an_output_delay_runs_between_the_strip_and_the_limiter() {
         .collect();
     let mut buf = PlanarBuffer::new(1, B as usize);
     let mut scratch = vec![0.0f32; B as usize];
-    for (k, block) in input.chunks_exact(B as usize).enumerate() {
+    for (k, block) in input.as_chunks::<{ B as usize }>().0.iter().enumerate() {
         let start = k as u64 * B;
         buf.channel_mut(0)[..B as usize].copy_from_slice(block);
         out.process(start, &mut buf, &mut scratch, B as usize);

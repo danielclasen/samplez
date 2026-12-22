@@ -1227,24 +1227,28 @@ impl Matrix {
         }
         let mut ramping = false;
         let mut next = resumed.iter().peekable();
-        for (c, &g) in gains.iter().enumerate() {
-            let ramp = if resumed.is_empty() || next.peek().is_none_or(|e| e.0 != c) {
-                if g == 0.0 || !valid_gain(g) {
-                    continue;
-                }
-                let mut ramp = Ramp::new(0.0);
-                let _ = ramp.set_target(g, len);
-                ramp
-            } else {
-                next.next().expect("peeked").1
-            };
-            ramping |= ramp.is_active();
-            self.columns[c % outputs].push(Term {
-                input: c / outputs,
-                ramp,
-                mask: 0,
-                ducked: false,
-            });
+        // Without an output there is no gain, and no row of length 0.
+        for (input, row) in gains.chunks_exact(outputs.max(1)).enumerate() {
+            for (j, (col, &g)) in self.columns.iter_mut().zip(row).enumerate() {
+                let c = input * outputs + j;
+                let ramp = if resumed.is_empty() || next.peek().is_none_or(|e| e.0 != c) {
+                    if g == 0.0 || !valid_gain(g) {
+                        continue;
+                    }
+                    let mut ramp = Ramp::new(0.0);
+                    let _ = ramp.set_target(g, len);
+                    ramp
+                } else {
+                    next.next().expect("peeked").1
+                };
+                ramping |= ramp.is_active();
+                col.push(Term {
+                    input,
+                    ramp,
+                    mask: 0,
+                    ducked: false,
+                });
+            }
         }
         if !self.masks.is_empty() {
             let cols = self.columns.iter_mut().zip(&mut self.ducks);

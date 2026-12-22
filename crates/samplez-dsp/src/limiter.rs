@@ -544,8 +544,7 @@ impl Limiter {
         let first = start + n as u64;
         let at = |index: u64| (index & MASK) as usize;
         for leg in 0..self.legs {
-            for i in 0..len {
-                let v = buf[leg * frames + n + i];
+            for (i, &v) in buf[leg * frames + n..][..len].iter().enumerate() {
                 self.x[at(first + i as u64)][leg] = if v.is_finite() { v } else { 0.0 };
             }
         }
@@ -554,21 +553,17 @@ impl Limiter {
             let mut s = [0.0f32; CHUNK];
             self.sidechain(path, first, len, &mut s);
             for i in 0..len {
-                gains[i] = self.gain(first + i as u64, s[i]);
+                let g = self.gain(first + i as u64, s[i]);
+                let w = self.wet.value_at(self.wet.pos + (n + i) as u32);
+                // At w = 1 the gain itself: 1 + (g - 1) rounds above g.
+                gains[i] = if w == 1.0 { g } else { 1.0 + w * (g - 1.0) };
             }
         }
-        for i in 0..len {
-            let w = self.wet.value_at(self.wet.pos + (n + i) as u32);
-            // At w = 1 the gain itself: 1 + (g - 1) rounds above g.
-            let k = if w == 1.0 {
-                gains[i]
-            } else {
-                1.0 + w * (gains[i] - 1.0)
-            };
-            let late = &self.x[at((first + i as u64).wrapping_sub(LIMITER_DELAY as u64))];
-            for leg in 0..self.legs {
-                let y = &mut buf[leg * frames + n + i];
-                *y = if k == 1.0 { late[leg] } else { late[leg] * k };
+        for leg in 0..self.legs {
+            let out = &mut buf[leg * frames + n..][..len];
+            for (i, (y, &k)) in out.iter_mut().zip(&gains).enumerate() {
+                let late = self.x[at((first + i as u64).wrapping_sub(LIMITER_DELAY as u64))][leg];
+                *y = if k == 1.0 { late } else { late * k };
             }
         }
     }

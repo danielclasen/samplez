@@ -316,12 +316,12 @@ fn output_release(mut o: Out) -> Out {
     o
 }
 
-const BACKWARD: u64 = 8_300;
-const RELEASE_OPEN: u64 = 8_360;
+const BACKWARD: u64 = 8_230;
+const RELEASE_OPEN: u64 = 8_250;
 const AT_ONCE: u64 = 437;
-const FLUSH: u64 = 18_154;
-const OVERFLOW: u64 = 12_012;
-const WITHDRAW: u64 = 8_096;
+const FLUSH: u64 = 18_054;
+const OVERFLOW: u64 = 11_649;
+const WITHDRAW: u64 = 7_957;
 const HASH_BLOCK: u64 = 8_274;
 const HASH_PAGE_END: u64 = 8_511;
 const SETTLE_PAGE: u64 = 2_090;
@@ -761,8 +761,8 @@ fn duck_batch(
 }
 
 const DUCK_RECALL_BLOCK_48: u64 = 231_239;
-const DUCK_RECALL_BLOCK_1024: u64 = 6_158_561;
-const FILL_DUCKED_BLOCK_48: u64 = 353_003;
+const DUCK_RECALL_BLOCK_1024: u64 = 6_109_232;
+const FILL_DUCKED_BLOCK_48: u64 = 248_251;
 const DIFF_MASKED_BLOCK_1024: u64 = 5_117_009;
 
 const DIFF_BLOCK_48: u64 = 465_600;
@@ -779,8 +779,8 @@ const DIFF_STEREO_64X56: u64 = 374_284;
 // 20,300: the fill now copies the eight cold detectors into the core,
 // aligns them and fades in through the ducked path. Callgrind counts are
 // deterministic, so the smaller margin holds.
-const FILL_BLOCK_48: u64 = 474_206;
-const FILL_BLOCK_1024: u64 = 9_631_507;
+const FILL_BLOCK_48: u64 = 302_009;
+const FILL_BLOCK_1024: u64 = 5_946_152;
 
 const RECALL_BLOCK_48: u64 = 1_291_097;
 const RECALL_BLOCK_1024: u64 = 31_257_737;
@@ -803,7 +803,7 @@ fn skip_setup() -> samplez::bench::Skip {
     samplez::bench::Skip::new(&libmxl, 64, 48, 64)
 }
 
-const SKIP_FULL: u64 = 3_438_134;
+const SKIP_FULL: u64 = 3_325_524;
 
 library_benchmark_group!(name = skips, benchmarks = [skip_meters]);
 
@@ -945,7 +945,7 @@ fn outputs_processed() -> samplez::bench::Outputs {
 // Measured 614,039 and 1,435,127. The limiter-only block measured
 // 613,421 before outputs could have a strip or a delay line: an output
 // that opts into neither costs about 19 instructions more for the checks.
-const OUTPUTS_LIMITER_ONLY: u64 = 675_443;
+const OUTPUTS_LIMITER_ONLY: u64 = 661_213;
 const OUTPUTS_PROCESSED: u64 = 1_578_640;
 
 library_benchmark_group!(name = outputs, benchmarks = [output_block]);

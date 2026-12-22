@@ -167,8 +167,8 @@ fn read(mut r: Read) -> Read {
     r
 }
 
-const READ_TWO_OF_16: u64 = 779;
-const READ_16_OF_16: u64 = 1_726;
+const READ_TWO_OF_16: u64 = 775;
+const READ_16_OF_16: u64 = 1_714;
 
 library_benchmark_group!(name = input, benchmarks = [read]);
 

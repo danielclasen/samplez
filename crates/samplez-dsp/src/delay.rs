@@ -296,17 +296,17 @@ impl Delay {
             self.floor = self.floor.max(end - 1 - to);
             return;
         }
+        let ramp = self.ramp;
         let mut up = Ramp::new(0.0);
-        let _ = up.set_target(1.0, self.ramp);
+        let _ = up.set_target(1.0, ramp);
         let mut down = Ramp::new(1.0);
-        let _ = down.set_target(0.0, self.ramp);
+        let _ = down.set_target(0.0, ramp);
+        let buf = &mut buf[..rings.len() * frames];
+        let (mut t, mut floor) = (self.taps, self.floor);
         for n in start..end {
-            self.taps.promote(n, self.ramp);
-            let t = self.taps;
-            let reach = u64::from(t.reach(n, self.ramp));
-            self.floor = self.floor.max(n.saturating_sub(reach));
-            let floor = self.floor;
-            let at = |ring: &History, n: u64, d: u32| {
+            t.promote(n, ramp);
+            floor = floor.max(n.saturating_sub(u64::from(t.reach(n, ramp))));
+            let at = |ring: &History, d: u32| {
                 let mut v = [0.0];
                 if n >= u64::from(d) && n - u64::from(d) >= floor {
                     ring.read(n - u64::from(d), &mut v);
@@ -314,19 +314,20 @@ impl Delay {
                 v[0]
             };
             let i = (n - start) as usize;
-            for (ring, leg) in rings.iter().zip(buf.chunks_exact_mut(frames)) {
-                leg[i] = if n < t.start {
-                    at(ring, n, t.from)
-                } else if t.fading(n, self.ramp) {
+            for (leg, ring) in rings.iter().enumerate() {
+                buf[leg * frames + i] = if n < t.start {
+                    at(ring, t.from)
+                } else if t.fading(n, ramp) {
                     let pos = (n - t.start) as u32;
-                    let (new, old) = (at(ring, n, t.to), at(ring, n, t.from));
+                    let (new, old) = (at(ring, t.to), at(ring, t.from));
                     new * up.value_at(pos) + old * down.value_at(pos)
                 } else {
-                    at(ring, n, t.to)
+                    at(ring, t.to)
                 };
             }
         }
-        self.taps.promote(end, self.ramp);
+        t.promote(end, ramp);
+        (self.taps, self.floor) = (t, floor);
     }
 }
 

@@ -622,6 +622,10 @@ impl RaftNetworkFactory<TypeConfig> for Network {
 impl Link {
     /// One RPC: unreachable when it got no answer, else openraft's answer
     /// or refusal on the other side.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the error is the one openraft's network trait takes"
+    )]
     async fn call<T: for<'de> Deserialize<'de>, E: std::error::Error>(
         &self,
         rpc: &str,

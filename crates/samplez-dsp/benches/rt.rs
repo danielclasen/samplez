@@ -357,11 +357,11 @@ fn limiter(
     (mut limiters, mut buf, mut scratch): (Vec<Limiter>, PlanarBuffer, Vec<f32>),
 ) -> (Vec<Limiter>, PlanarBuffer, Vec<f32>) {
     for (o, l) in limiters.iter_mut().enumerate() {
-        for (c, leg) in scratch.chunks_exact_mut(B).enumerate() {
+        for (c, leg) in scratch.as_chunks_mut::<B>().0.iter_mut().enumerate() {
             leg.copy_from_slice(&buf.channel(2 * o + c)[..B]);
         }
         l.process(B as u64, black_box(&mut scratch), B);
-        for (c, leg) in scratch.chunks_exact(B).enumerate() {
+        for (c, leg) in scratch.as_chunks::<B>().0.iter().enumerate() {
             buf.channel_mut(2 * o + c)[..B].copy_from_slice(leg);
         }
     }
@@ -461,17 +461,20 @@ fn detectors() -> (Vec<Detector>, PlanarBuffer, Vec<f32>) {
     (v, signal(INPUTS), vec![0.0; B])
 }
 
+/// The keys of detector `g`. A closure written in a benchmark carries the
+/// benchmark's path in its type, so a function generic over it matches
+/// the pattern Callgrind toggles collection at, and goes uncounted.
+fn keys<'a>(buf: &'a PlanarBuffer, g: usize) -> impl Fn(usize, usize) -> &'a [f32] {
+    move |k, _| black_box(buf.channel(g * MAX_KEYS + k))
+}
+
 #[library_benchmark]
 #[bench::block(setup = detectors, config = limit(DUCK))]
 fn duck(
     (mut detectors, buf, mut envelope): (Vec<Detector>, PlanarBuffer, Vec<f32>),
 ) -> (Vec<Detector>, PlanarBuffer, Vec<f32>) {
     for (g, d) in detectors.iter_mut().enumerate() {
-        d.process(
-            B,
-            |k, _| black_box(buf.channel(g * MAX_KEYS + k)),
-            &mut envelope,
-        );
+        d.process(B, keys(&buf, g), &mut envelope);
     }
     (detectors, buf, envelope)
 }
@@ -514,11 +517,7 @@ fn duck_metered(
     (mut detectors, buf, mut envelope): (Vec<Detector>, PlanarBuffer, Vec<f32>),
 ) -> (Vec<Detector>, PlanarBuffer, Vec<f32>) {
     for (g, d) in detectors.iter_mut().enumerate() {
-        black_box(d.process_metered(
-            B,
-            |k, _| black_box(buf.channel(g * MAX_KEYS + k)),
-            &mut envelope,
-        ));
+        black_box(d.process_metered(B, keys(&buf, g), &mut envelope));
     }
     (detectors, buf, envelope)
 }
@@ -599,18 +598,18 @@ const CORE_COPY: u64 = 31_700;
 const DUCK_METERED: u64 = 409_172;
 const DUCK_IDLE: u64 = 4_002;
 const DUCK_COPY: u64 = 22_310;
-const HISTORY_BLOCK: u64 = 45_000;
+const HISTORY_BLOCK: u64 = 43_926;
 const MATRIX_SCALAR: u64 = 8_306_000;
 const MATRIX_AVX2: u64 = 1_051_000;
 const DELAYED_SCALAR: u64 = 8_010_000;
-const DELAYED_AVX2: u64 = 1_228_000;
+const DELAYED_AVX2: u64 = 1_202_100;
 const DUCKED_SCALAR: u64 = 17_217_000;
-const DUCKED_AVX2: u64 = 5_868_000;
+const DUCKED_AVX2: u64 = 5_766_986;
 const VARIED_SCALAR: u64 = 17_204_000;
-const VARIED_AVX2: u64 = 5_858_000;
-const METERS_SCALAR: u64 = 1_118_000;
-const METERS_AVX2: u64 = 303_000;
-const INPUT_TRUE_PEAK_AVX2: u64 = 94_500;
+const VARIED_AVX2: u64 = 5_759_383;
+const METERS_SCALAR: u64 = 923_334;
+const METERS_AVX2: u64 = 300_531;
+const INPUT_TRUE_PEAK_AVX2: u64 = 93_469;
 const INPUT_METERS: u64 = 152_623;
 const METER_GAPS: u64 = 58_937;
 const STRIPS_RAMPING: u64 = 1_502_708;
@@ -619,12 +618,12 @@ const STRIPS_RAMPING_FAST: u64 = 1_771_069;
 const STRIPS_SETTLED_FAST: u64 = 1_273_161;
 const DUCK: u64 = 407_817;
 const LIMITERS_ON: u64 = 655_232;
-const LIMITERS_OFF: u64 = 171_994;
-const DELAYS_SETTLED: u64 = 372_606;
-const DELAYS_FADING: u64 = 473_348;
+const LIMITERS_OFF: u64 = 142_320;
+const DELAYS_SETTLED: u64 = 327_763;
+const DELAYS_FADING: u64 = 458_989;
 const DUCK_ADVANCE: u64 = 4_065;
-const TONE_SETTLED: u64 = 11_072;
-const TONE_CROSSFADING: u64 = 16_847;
+const TONE_SETTLED: u64 = 10_925;
+const TONE_CROSSFADING: u64 = 16_535;
 const TONE_IDENT: u64 = 29_499;
 
 library_benchmark_group!(

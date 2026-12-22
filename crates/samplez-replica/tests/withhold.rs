@@ -920,8 +920,8 @@ async fn a_block_withheld_on_one_output_withdraws_every_output_in_the_pass() {
                 .get(j)
                 .is_some_and(|s| s.kind == Kind::Fenced)
         };
-        for o in 0..2 {
-            let standing = st.outputs[o].statuses.standing();
+        for output in &st.outputs[..2] {
+            let standing = output.statuses.standing();
             assert!(
                 matches!(standing, Standing::Committing { .. }),
                 "{standing:?}"

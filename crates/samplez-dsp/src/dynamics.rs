@@ -462,14 +462,37 @@ impl Gate {
             self.interval.rest(frames);
             return;
         }
+        let wet = self.wet.0;
+        if wet.is_active() {
+            let level = |gain: f32, n: usize| {
+                let w = wet.value_at(wet.pos + n as u32);
+                1.0 + w * (gain - 1.0)
+            };
+            self.apply(buf, legs, frames, level);
+        } else {
+            let w = wet.target();
+            self.apply(buf, legs, frames, |gain, _| 1.0 + w * (gain - 1.0));
+        }
+        self.wet.0.advance(frames);
+    }
+
+    /// Runs the gain computer over `frames` samples and multiplies sample
+    /// `n` by `level` of its gain and `n`: the switch's effect, a closure
+    /// so that a switch at rest costs nothing per sample.
+    fn apply(
+        &mut self,
+        buf: &mut [f32],
+        legs: usize,
+        frames: usize,
+        level: impl Fn(f32, usize) -> f32,
+    ) {
         let u = *self;
         let (mut y, mut hold, mut iv) = (self.y, self.hold, self.interval);
         if iv.every_sample() {
             let mut gain = iv.to;
             for n in 0..frames {
                 gain = u.compute(&mut y, &mut hold, key(buf, legs, frames, n), 1);
-                let w = u.wet.0.value_at(u.wet.0.pos + n as u32);
-                let g = 1.0 + w * (gain - 1.0);
+                let g = level(gain, n);
                 if g != 1.0 {
                     for leg in 0..legs {
                         buf[leg * frames + n] *= g;
@@ -485,8 +508,7 @@ impl Gate {
                 } else {
                     iv.gain(k)
                 };
-                let w = u.wet.0.value_at(u.wet.0.pos + n as u32);
-                let g = 1.0 + w * (gain - 1.0);
+                let g = level(gain, n);
                 if g != 1.0 {
                     for leg in 0..legs {
                         buf[leg * frames + n] *= g;
@@ -500,7 +522,6 @@ impl Gate {
         self.y = y;
         self.hold = hold;
         self.interval = iv;
-        self.wet.0.advance(frames);
     }
 
     /// Moves the switch ramp on. The smoothed gain and the hold stay as
@@ -654,15 +675,41 @@ impl Comp {
             self.makeup.advance(frames);
             return;
         }
+        let (wet, makeup) = (self.wet.0, self.makeup);
+        if wet.is_active() || makeup.is_active() {
+            let level = |reduction: f32, n: usize| {
+                let gain = reduction * makeup.value_at(makeup.pos + n as u32);
+                let w = wet.value_at(wet.pos + n as u32);
+                1.0 + w * (gain - 1.0)
+            };
+            self.apply(buf, legs, frames, level);
+        } else {
+            let (m, w) = (makeup.target(), wet.target());
+            let level = |reduction: f32, _| 1.0 + w * (reduction * m - 1.0);
+            self.apply(buf, legs, frames, level);
+        }
+        self.makeup.advance(frames);
+        self.wet.0.advance(frames);
+    }
+
+    /// Runs the gain computer over `frames` samples and multiplies sample
+    /// `n` by `level` of its reduction and `n`: the makeup gain and the
+    /// switch's effect, a closure so that ramps at rest cost nothing per
+    /// sample.
+    fn apply(
+        &mut self,
+        buf: &mut [f32],
+        legs: usize,
+        frames: usize,
+        level: impl Fn(f32, usize) -> f32,
+    ) {
         let c = *self;
         let (mut y, mut iv) = (self.y, self.interval);
         if iv.every_sample() {
             let mut reduction = iv.to;
             for n in 0..frames {
                 reduction = c.compute(&mut y, key(buf, legs, frames, n), 1);
-                let gain = reduction * c.makeup.value_at(c.makeup.pos + n as u32);
-                let w = c.wet.0.value_at(c.wet.0.pos + n as u32);
-                let g = 1.0 + w * (gain - 1.0);
+                let g = level(reduction, n);
                 if g != 1.0 {
                     for leg in 0..legs {
                         buf[leg * frames + n] *= g;
@@ -678,9 +725,7 @@ impl Comp {
                 } else {
                     iv.gain(k)
                 };
-                let gain = reduction * c.makeup.value_at(c.makeup.pos + n as u32);
-                let w = c.wet.0.value_at(c.wet.0.pos + n as u32);
-                let g = 1.0 + w * (gain - 1.0);
+                let g = level(reduction, n);
                 if g != 1.0 {
                     for leg in 0..legs {
                         buf[leg * frames + n] *= g;
@@ -693,8 +738,6 @@ impl Comp {
         }
         self.y = y;
         self.interval = iv;
-        self.makeup.advance(frames);
-        self.wet.0.advance(frames);
     }
 
     /// Moves the switch and makeup ramps on. The smoothed gain stays as
@@ -1816,6 +1859,82 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Fails where `y` moves by more than one step of a linear ramp of
+    /// `len` samples between the levels `from` and `to`, from the sample
+    /// before `at` to the one after the ramp.
+    fn assert_no_step(y: &[f32], at: usize, len: usize, from: f32, to: f32) {
+        let whole = (f64::from(to) - f64::from(from)).abs();
+        assert!(whole > 0.0005, "the change moves {whole}");
+        let bound = whole / len as f64 * 1.001 + 8.0 * f64::from(f32::EPSILON) * whole;
+        for n in at - 1..at + len {
+            let step = (f64::from(y[n + 1]) - f64::from(y[n])).abs();
+            assert!(step <= bound, "sample {n}: steps {step} > {bound}");
+        }
+    }
+
+    /// Switching a closed gate off ramps its gain from the floor to 1
+    /// over the ramp's length, from any sample, and the bits do not
+    /// depend on the blocks, one of which the ramp ends inside.
+    #[test]
+    fn switching_a_closed_gate_off_ramps_without_a_step() {
+        let len = 480;
+        let x = vec![db_to_gain(-60.0); 48_000 + 2400];
+        let at = 48_000 + 203;
+        for attack_ms in [0.1, 1.0] {
+            let p = GateParams {
+                attack_ms,
+                ..gate(-40.0, 20.0)
+            };
+            let runs = [48, 5, 1000].map(|b| {
+                let mut g = Gate::new();
+                g.set(&p, 0);
+                let mut y = run(|b| g.process(b, 1, b.len()), &x[..at], b);
+                g.set(
+                    &GateParams {
+                        enabled: false,
+                        ..p
+                    },
+                    len as u32,
+                );
+                y.extend(run(|b| g.process(b, 1, b.len()), &x[at..], b));
+                y
+            });
+            assert!(runs.iter().all(|r| r == &runs[0]), "blocks differ");
+            let y = &runs[0];
+            let closed = x[0] * db_to_gain(-20.0);
+            assert!((y[at - 1] / closed - 1.0).abs() < 1.0e-3, "not closed");
+            assert_eq!(y[at + len..], x[at + len..], "after the ramp");
+            assert_no_step(y, at, len, y[at - 1], x[0]);
+        }
+    }
+
+    /// A change of the makeup alone, the switch at rest, ramps over the
+    /// ramp's length from any sample: the output is the old makeup's
+    /// before it and the new one's after, and the bits do not depend on
+    /// the blocks.
+    #[test]
+    fn a_makeup_change_ramps_without_a_step() {
+        let len = 480;
+        let x = vec![db_to_gain(-6.0); 48_000 + 2400];
+        let at = 48_000 + 203;
+        for attack in [0.1, 1.0] {
+            let p = heavy(attack, 0.0, 1.0);
+            let q = CompParams {
+                makeup_db: 0.0,
+                ..p
+            };
+            let runs = [48, 5, 1000].map(|b| run_comp(&p, &[(at, q)], len as u32, &x, 1, b));
+            assert!(runs.iter().all(|r| r == &runs[0]), "blocks differ");
+            let y = &runs[0];
+            let before = run_comp(&p, &[], 0, &x, 1, 48);
+            let after = run_comp(&q, &[], 0, &x, 1, 48);
+            assert_eq!(y[len..at], before[len..at], "before the change");
+            assert_ne!(y[at], after[at], "at the new makeup at once");
+            assert_eq!(y[at + len..], after[at + len..], "after the ramp");
+            assert_no_step(y, at, len, before[at], after[at]);
         }
     }
 
