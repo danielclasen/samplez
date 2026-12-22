@@ -597,7 +597,7 @@ fn setup_history() -> (Started, Vec<History>, PlanarBuffer) {
 const CORE_COPY: u64 = 31_700;
 const DUCK_METERED: u64 = 409_172;
 const DUCK_IDLE: u64 = 4_002;
-const DUCK_COPY: u64 = 22_310;
+const DUCK_COPY: u64 = 22_277;
 const HISTORY_BLOCK: u64 = 43_926;
 const MATRIX_SCALAR: u64 = 8_306_000;
 const MATRIX_AVX2: u64 = 1_051_000;
