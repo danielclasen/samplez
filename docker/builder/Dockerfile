@@ -1,7 +1,7 @@
 # Build environment for samplez: Rust, clang and libclang for bindgen, a
 # Release build of libmxl installed under /opt/mxl, and the
 # tools of the RT gates.
-FROM debian:trixie-20261027@sha256:2dc419c6d7fe3dad0a2f9fd469c34cc90b0f9ba642d8fde837fe3d7d34a0e7f1 AS libmxl
+FROM debian:trixie-20261123@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 AS libmxl
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
@@ -42,7 +42,7 @@ RUN cmake --preset Linux-Clang-Release \
       fi; \
     done
 
-FROM debian:trixie-20261027@sha256:2dc419c6d7fe3dad0a2f9fd469c34cc90b0f9ba642d8fde837fe3d7d34a0e7f1
+FROM debian:trixie-20261123@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
