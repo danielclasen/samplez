@@ -20,7 +20,7 @@ samplez-dsp = { path = "crates/samplez-dsp", version = "0.28.4" }
 samplez-mxl = { path = "crates/samplez-mxl", version = "0.28.4" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-xxhash-rust = { version = "=0.8.15", features = ["xxh3"] }
+xxhash-rust = { version = "=0.8.21", features = ["xxh3"] }
 
 # The end-to-end scenarios need SCHED_FIFO and mlockall to hold their
 # timing: `cargo test --workspace` leaves them out, CI runs them with
