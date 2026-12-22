@@ -108,6 +108,15 @@ impl ResolvesServerCert for Resolver {
     }
 }
 
+/// The crypto provider of every TLS configuration, unless the process has
+/// a default provider, which [`crate::client::builder`] takes instead; and
+/// the source of random bits. rustls deprecates ring's for its missing post-quantum key
+/// exchange; its other one, aws-lc, is a C library to build.
+#[allow(deprecated)]
+pub fn ring_provider() -> CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 struct Files {
     cert: PathBuf,
     key: PathBuf,
@@ -169,7 +178,7 @@ impl ListenerTls {
             }
             _ => {}
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(ring_provider());
         let (files, key) = match tls.mode {
             TlsMode::Files => {
                 let (Some(cert), Some(key)) = (&tls.cert_file, &tls.key_file) else {
@@ -605,7 +614,9 @@ fn self_signed(sans: &[String], provider: &CryptoProvider) -> Result<Presented, 
     params.not_after = params.not_before + SELF_SIGNED_VALIDITY;
     // Apple platforms refuse a TLS server certificate without it.
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-    let signing_key = rcgen::KeyPair::generate().map_err(|e| failed(&e))?;
+    // P-384 by name: rcgen's own default changes between its releases.
+    let signing_key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).map_err(|e| failed(&e))?;
     let not_after = Some(u64::try_from(params.not_after.unix_timestamp()).map_err(|e| failed(&e))?);
     let cert = params.self_signed(&signing_key).map_err(|e| failed(&e))?;
     let key = PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
@@ -770,7 +781,7 @@ mod tests {
         for root in roots {
             store.add((*root).clone()).unwrap();
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(ring_provider());
         let builder = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -834,6 +845,18 @@ mod tests {
             Some(67_090_118_400),
             "4096-01-01, rcgen's default"
         );
+    }
+
+    /// The key's curve is chosen here, not by rcgen's default.
+    #[test]
+    fn a_self_signed_certificate_has_a_p384_key() {
+        use rustls::SignatureScheme::{ECDSA_NISTP256_SHA256, ECDSA_NISTP384_SHA384};
+        let made = self_signed(&["localhost".into()], &ring_provider()).unwrap();
+        let signer = made
+            .key
+            .key
+            .choose_scheme(&[ECDSA_NISTP256_SHA256, ECDSA_NISTP384_SHA384]);
+        assert_eq!(signer.unwrap().scheme(), ECDSA_NISTP384_SHA384);
     }
 
     #[tokio::test]
@@ -938,7 +961,7 @@ mod tests {
         let der = tls.resolver.get().key.cert[0].clone();
         let mut roots = RootCertStore::empty();
         roots.add(der.clone()).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(ring_provider());
         let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
             .unwrap();

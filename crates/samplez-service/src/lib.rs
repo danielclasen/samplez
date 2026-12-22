@@ -13,6 +13,7 @@ use std::io;
 use std::path::PathBuf;
 
 pub mod auth;
+pub mod client;
 pub mod config;
 pub mod metrics;
 pub mod oidc;

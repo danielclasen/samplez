@@ -566,7 +566,7 @@ impl Oidc {
         };
         // No redirect is followed: a token request sent on would carry the
         // code, the verifier and the client secret wherever it pointed.
-        let http = reqwest::Client::builder()
+        let http = crate::client::builder()?
             .timeout(tuning.timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()

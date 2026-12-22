@@ -722,7 +722,7 @@ impl Sessions {
             )));
         }
         let mut nonce = [0u8; 16];
-        rustls::crypto::ring::default_provider()
+        crate::tls::ring_provider()
             .secure_random
             .fill(&mut nonce)
             .map_err(|_| Error::Config("the random source failed".into()))?;

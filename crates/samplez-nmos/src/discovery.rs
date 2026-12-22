@@ -488,12 +488,19 @@ mod tests {
         let rec = |n: &str, d: RData| Record::from_rdata(name(n), 60, d);
         let service = "_nmos-register._tcp.test.example.";
         let txt = |pri: &str| {
-            RData::TXT(TXT::new(vec![
-                "api_ver=v1.2,v1.3".into(),
-                "api_proto=http".into(),
-                "api_auth=false".into(),
-                format!("pri={pri}"),
-            ]))
+            RData::TXT(
+                TXT::try_new(
+                    [
+                        "api_ver=v1.2,v1.3",
+                        "api_proto=http",
+                        "api_auth=false",
+                        &format!("pri={pri}"),
+                    ]
+                    .into_iter()
+                    .map(str::as_bytes),
+                )
+                .unwrap(),
+            )
         };
         let a = |ip: [u8; 4]| RData::A(A::from(std::net::Ipv4Addr::from(ip)));
         let zone = vec![
@@ -513,12 +520,14 @@ mod tests {
             rec("two._nmos-register._tcp.test.example.", txt("5")),
             rec(
                 "old._nmos-register._tcp.test.example.",
-                RData::TXT(TXT::new(vec![
-                    "api_ver=v1.2".into(),
-                    "api_proto=http".into(),
-                    "api_auth=false".into(),
-                    "pri=0".into(),
-                ])),
+                RData::TXT(
+                    TXT::try_new(
+                        ["api_ver=v1.2", "api_proto=http", "api_auth=false", "pri=0"]
+                            .into_iter()
+                            .map(str::as_bytes),
+                    )
+                    .unwrap(),
+                ),
             ),
             rec(
                 "one._nmos-register._tcp.test.example.",
