@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   lint:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -127,7 +127,7 @@ jobs:
   # The debug tests, then the end-to-end scenarios over the debug build
   # on the same runner, as before.
   debug:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -201,7 +201,7 @@ jobs:
   # under KVM with the builder image as the guest's root file system, so
   # the test binary runs against the libmxl and glibc it was built with.
   vm-clock:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -293,7 +293,7 @@ jobs:
           grep "deadline misses" vm.log >> "$GITHUB_STEP_SUMMARY"
 
   release:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -342,7 +342,7 @@ jobs:
   # their own. They read the release job's dependency cache and save
   # none.
   e2e-release:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -381,7 +381,7 @@ jobs:
   # makes, so Valgrind runs with ASLR on; the counts do not move with
   # it (two runs give equal counts).
   rt-gates:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -455,7 +455,7 @@ jobs:
   # fails on any result not Pass that tests/nmos/expected.json does not
   # list with its reason.
   nmos:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -514,7 +514,7 @@ jobs:
   ci:
     if: always()
     needs: [lint, debug, vm-clock, release, e2e-release, rt-gates, nmos]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Every job passed
         env:
