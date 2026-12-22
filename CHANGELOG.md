@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.29.0](https://github.com/danielclasen/samplez/compare/v0.28.4...v0.29.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* **service:** OidcConfig.operator_role and viewer_role are Vec<String>, oidc::role takes slices, and an unset viewerRole admits operators only.
+
+### Features
+
+* **service:** take lists of operator and viewer roles ([#214](https://github.com/danielclasen/samplez/issues/214)) ([ae8b316](https://github.com/danielclasen/samplez/commit/ae8b316ecdb2d09a9e305ae5c32f35fa03f4f296))
+
+
+### Bug Fixes
+
+* **deps:** update rust crate xxhash-rust to v0.8.21 ([#220](https://github.com/danielclasen/samplez/issues/220)) ([c7191e8](https://github.com/danielclasen/samplez/commit/c7191e876c357786801a701c759bd1ad9e93c5f4))
+
 ## [0.28.4](https://github.com/danielclasen/samplez/compare/v0.28.3...v0.28.4) (2026-12-09)
 
 
