@@ -76,8 +76,8 @@ RUN curl -sSfo /tmp/rustup-init \
 # (formerly iai-callgrind) runner for the instruction-count benchmarks.
 # renovate: datasource=rust-version depName=rust-nightly
 ARG NIGHTLY=nightly-2026-09-20
-# renovate: datasource=crate depName=gungraun-runner
-ARG GUNGRAUN_VERSION=0.20.0
+# renovate: datasource=crate depName=gungraun-runner versioning=semver
+ARG GUNGRAUN_VERSION=0.20.1
 # renovate: datasource=deb depName=valgrind registryUrl=https://deb.debian.org/debian?suite=trixie&components=main&binaryArch=amd64 versioning=deb
 ARG VALGRIND_VERSION=1:3.24.0-3
 RUN apt-get update \

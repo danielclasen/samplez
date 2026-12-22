@@ -47,7 +47,7 @@ semicolon_if_nothing_returned = "warn"
 unreadable_literal = "warn"
 
 [dev-dependencies]
-gungraun = "=0.20.0"
+gungraun = "=0.20.1"
 
 # Instruction-count gates under Callgrind; CI runs them with
 # `cargo bench --bench rt` in the builder image.

@@ -26,7 +26,7 @@ xxhash-rust = { version = "=0.8.15", features = ["xxh3"] }
 # timing: `cargo test --workspace` leaves them out, CI runs them with
 # `--test hop` in a container with rtprio and memlock limits raised.
 [dev-dependencies]
-gungraun = "=0.20.0"
+gungraun = "=0.20.1"
 samplez-mxl = { path = "crates/samplez-mxl", version = "0.28.4", features = ["test-hooks"] }
 
 # Instruction-count gates under Callgrind; CI runs them with
