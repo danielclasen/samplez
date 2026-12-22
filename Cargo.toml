@@ -15,7 +15,7 @@ members = ["crates/samplez-dsp", "crates/samplez-mxl", "crates/samplez-nmos", "c
 
 libc = "0.2"
 mxl-sys = { git = "https://github.com/dmf-mxl/mxl", tag = "v1.1.0", features = ["mxl-not-built"] }
-rtrb = "0.3"
+rtrb = "0.4"
 samplez-dsp = { path = "crates/samplez-dsp", version = "0.29.0" }
 samplez-mxl = { path = "crates/samplez-mxl", version = "0.29.0" }
 serde = { version = "1", features = ["derive", "rc"] }

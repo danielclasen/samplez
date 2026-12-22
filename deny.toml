@@ -2,8 +2,10 @@
 # CI runs `cargo deny check licenses` against it.
 [licenses]
 allow = ["Apache-2.0", "BSD-3-Clause", "BSL-1.0", "ISC", "MIT", "Unicode-3.0"]
-# Reached only through samplez-nmos's jsonschema dev-dependency.
 exceptions = [
+  # Reached only through samplez-nmos's jsonschema dev-dependency.
   { crate = "borrow-or-share", allow = ["MIT-0"] },
   { crate = "foldhash", allow = ["Zlib"] },
+  # Reached only through reqwest's rustls-platform-verifier, on wasm32.
+  { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
 ]

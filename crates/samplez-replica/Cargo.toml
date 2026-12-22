@@ -10,14 +10,14 @@ publish = false
 
 [dependencies]
 axum = { version = "=0.8.9", features = ["ws"] }
-base64 = "=0.22.1"
+base64 = "=0.23.1"
 futures-util = { version = "=0.3.34", default-features = false, features = ["alloc"] }
 http-body-util = "=0.1.5"
-hyper = { version = "=1.12.0", features = ["client", "http1"] }
+hyper = { version = "=1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
 libc = "=0.2.191"
 openraft = "=0.9.26"
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 samplez = { path = "../..", version = "0.29.0" }
 samplez-dsp = { path = "../samplez-dsp", version = "0.29.0" }
 samplez-mxl = { path = "../samplez-mxl", version = "0.29.0" }
@@ -31,8 +31,8 @@ xxhash-rust = { version = "=0.8.21", features = ["xxh3"] }
 
 [dev-dependencies]
 futures-util = { version = "=0.3.34", default-features = false, features = ["alloc", "sink"] }
-rcgen = { version = "=0.14.10", default-features = false, features = ["pem", "crypto", "ring"] }
-rtrb = "=0.3.6"
+rcgen = { version = "=0.14.12", default-features = false, features = ["pem", "crypto", "ring"] }
+rtrb = "=0.4.1"
 tokio = { version = "=1.54.1", features = ["macros", "net", "rt", "sync", "test-util", "time"] }
 
 # clippy.toml's blocking primitives: allowed here, denied in the RT

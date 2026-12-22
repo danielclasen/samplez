@@ -10,17 +10,17 @@ publish = false
 
 [dependencies]
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
-hickory-resolver = "=0.26.3"
+hickory-resolver = "=0.26.4"
 libc = "=0.2.191"
-mdns-sd = { version = "=0.21.7", default-features = false }
+mdns-sd = { version = "=0.22.1", default-features = false }
 # Plain HTTP to the registry: registries advertising api_proto=https are
 # not used.
-reqwest = { version = "=0.12.28", default-features = false }
+reqwest = { version = "=0.13.5", default-features = false }
 samplez-service = { path = "../samplez-service", version = "0.29.0" }
 serde_json = "=1.0.157"
 tokio = { version = "=1.54.1", features = ["macros", "rt", "sync", "time"] }
 tracing = "=0.1.44"
-uuid = { version = "=1.29.2", features = ["serde", "v5"] }
+uuid = { version = "=1.29.3", features = ["serde", "v5"] }
 
 [dev-dependencies]
 jsonschema = { version = "=0.65.0", default-features = false }

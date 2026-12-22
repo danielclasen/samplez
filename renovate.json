@@ -27,7 +27,7 @@
       "description": "Crates the released crates compile in ship to every product built on samplez, so they land as fix(deps) and cut a release. Grouped because the exact pins of one crate across the workspace must move together. 14 days because lint fails a crates.io release younger than that.",
       "matchManagers": ["cargo"],
       "matchDatasources": ["crate"],
-      "matchPackageNames": ["!libm", "!xxhash-rust", "!gungraun", "!jsonschema", "!tokio-tungstenite", "!tower", "!tracing-subscriber"],
+      "matchPackageNames": ["!libm", "!xxhash-rust", "!openraft", "!gungraun", "!jsonschema", "!tokio-tungstenite", "!tower", "!tracing-subscriber"],
       "groupName": "Rust crates",
       "minimumReleaseAge": "14 days",
       "semanticCommitType": "fix",
@@ -37,6 +37,15 @@
       "description": "libm and xxhash-rust decide the samples and the page hashes, so a bump is a COMPUTE_VERSION or PROTOCOL question and gets a PR of its own that the goldens judge.",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["libm", "xxhash-rust"],
+      "minimumReleaseAge": "14 days",
+      "semanticCommitType": "fix",
+      "semanticCommitScope": "deps"
+    },
+    {
+      "description": "openraft defines the storage and network traits samplez-replica implements, the log, vote and RPC types it mirrors to store and send, and how leaders are elected, so a bump gets a PR of its own. Held below 0.10: a rolling upgrade runs both versions in one set and nothing keeps their raft RPCs apart, so 0.10 waits for tests of a mixed set.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["openraft"],
+      "allowedVersions": "<0.10",
       "minimumReleaseAge": "14 days",
       "semanticCommitType": "fix",
       "semanticCommitScope": "deps"

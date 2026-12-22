@@ -82,7 +82,7 @@ pub fn random_id() -> io::Result<u64> {
 
 fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
-    rustls::crypto::ring::default_provider()
+    samplez_service::tls::ring_provider()
         .secure_random
         .fill(&mut bytes)
         .map_err(|_| io::Error::other("no random bits"))?;
@@ -280,7 +280,7 @@ impl Kube {
                         .add(cert.map_err(io::Error::other)?)
                         .map_err(io::Error::other)?;
                 }
-                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                let provider = Arc::new(samplez_service::tls::ring_provider());
                 let config = rustls::ClientConfig::builder_with_provider(provider)
                     .with_safe_default_protocol_versions()
                     .map_err(io::Error::other)?

@@ -172,7 +172,7 @@ impl Api {
             )
             .with_state(self.clone());
         let (ca, cert, key) = authority_for_loopback();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(samplez_service::tls::ring_provider());
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

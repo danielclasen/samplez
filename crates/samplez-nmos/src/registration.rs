@@ -96,8 +96,16 @@ fn absolute(base: &str, location: &str) -> String {
     format!("{origin}{location}")
 }
 
+fn http_client(timeout: Duration) -> Result<Client, String> {
+    samplez_service::client::builder()
+        .map_err(|e| e.to_string())?
+        .timeout(timeout)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) async fn run(inner: Arc<Inner>) {
-    let http = match Client::builder().timeout(inner.cfg.heartbeat).build() {
+    let http = match http_client(inner.cfg.heartbeat) {
         Ok(c) => c,
         Err(e) => {
             tracing::error!("nmos: no HTTP client, the node does not register: {e}");
@@ -416,7 +424,7 @@ pub(crate) async fn unregister(inner: &Inner) {
     let Some(base) = base else {
         return;
     };
-    let Ok(http) = Client::builder().timeout(inner.cfg.heartbeat).build() else {
+    let Ok(http) = http_client(inner.cfg.heartbeat) else {
         return;
     };
     let client = Registrar {
