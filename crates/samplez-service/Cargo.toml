@@ -30,7 +30,7 @@ utoipa = "=6.0.0"
 
 [dev-dependencies]
 tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
-tokio-tungstenite = "=0.29.0"
+tokio-tungstenite = "=0.30.0"
 tower = { version = "=0.5.3", features = ["util"] }
 
 # clippy.toml's blocking primitives: allowed here, denied in the RT
