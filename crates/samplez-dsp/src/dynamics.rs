@@ -462,14 +462,37 @@ impl Gate {
             self.interval.rest(frames);
             return;
         }
+        let wet = self.wet.0;
+        if wet.is_active() {
+            let level = |gain: f32, n: usize| {
+                let w = wet.value_at(wet.pos + n as u32);
+                1.0 + w * (gain - 1.0)
+            };
+            self.apply(buf, legs, frames, level);
+        } else {
+            let w = wet.target();
+            self.apply(buf, legs, frames, |gain, _| 1.0 + w * (gain - 1.0));
+        }
+        self.wet.0.advance(frames);
+    }
+
+    /// Runs the gain computer over `frames` samples and multiplies sample
+    /// `n` by `level` of its gain and `n`: the switch's effect, a closure
+    /// so that a switch at rest costs nothing per sample.
+    fn apply(
+        &mut self,
+        buf: &mut [f32],
+        legs: usize,
+        frames: usize,
+        level: impl Fn(f32, usize) -> f32,
+    ) {
         let u = *self;
         let (mut y, mut hold, mut iv) = (self.y, self.hold, self.interval);
         if iv.every_sample() {
             let mut gain = iv.to;
             for n in 0..frames {
                 gain = u.compute(&mut y, &mut hold, key(buf, legs, frames, n), 1);
-                let w = u.wet.0.value_at(u.wet.0.pos + n as u32);
-                let g = 1.0 + w * (gain - 1.0);
+                let g = level(gain, n);
                 if g != 1.0 {
                     for leg in 0..legs {
                         buf[leg * frames + n] *= g;
@@ -485,8 +508,7 @@ impl Gate {
                 } else {
                     iv.gain(k)
                 };
-                let w = u.wet.0.value_at(u.wet.0.pos + n as u32);
-                let g = 1.0 + w * (gain - 1.0);
+                let g = level(gain, n);
                 if g != 1.0 {
                     for leg in 0..legs {
                         buf[leg * frames + n] *= g;
@@ -500,7 +522,6 @@ impl Gate {
         self.y = y;
         self.hold = hold;
         self.interval = iv;
-        self.wet.0.advance(frames);
     }
 
     /// Moves the switch ramp on. The smoothed gain and the hold stay as
@@ -654,15 +675,41 @@ impl Comp {
             self.makeup.advance(frames);
             return;
         }
+        let (wet, makeup) = (self.wet.0, self.makeup);
+        if wet.is_active() || makeup.is_active() {
+            let level = |reduction: f32, n: usize| {
+                let gain = reduction * makeup.value_at(makeup.pos + n as u32);
+                let w = wet.value_at(wet.pos + n as u32);
+                1.0 + w * (gain - 1.0)
+            };
+            self.apply(buf, legs, frames, level);
+        } else {
+            let (m, w) = (makeup.target(), wet.target());
+            let level = |reduction: f32, _| 1.0 + w * (reduction * m - 1.0);
+            self.apply(buf, legs, frames, level);
+        }
+        self.makeup.advance(frames);
+        self.wet.0.advance(frames);
+    }
+
+    /// Runs the gain computer over `frames` samples and multiplies sample
+    /// `n` by `level` of its reduction and `n`: the makeup gain and the
+    /// switch's effect, a closure so that ramps at rest cost nothing per
+    /// sample.
+    fn apply(
+        &mut self,
+        buf: &mut [f32],
+        legs: usize,
+        frames: usize,
+        level: impl Fn(f32, usize) -> f32,
+    ) {
         let c = *self;
         let (mut y, mut iv) = (self.y, self.interval);
         if iv.every_sample() {
             let mut reduction = iv.to;
             for n in 0..frames {
                 reduction = c.compute(&mut y, key(buf, legs, frames, n), 1);
-                let gain = reduction * c.makeup.value_at(c.makeup.pos + n as u32);
-                let w = c.wet.0.value_at(c.wet.0.pos + n as u32);
-                let g = 1.0 + w * (gain - 1.0);
+                let g = level(reduction, n);
                 if g != 1.0 {
                     for leg in 0..legs {
                         buf[leg * frames + n] *= g;
@@ -678,9 +725,7 @@ impl Comp {
                 } else {
                     iv.gain(k)
                 };
-                let gain = reduction * c.makeup.value_at(c.makeup.pos + n as u32);
-                let w = c.wet.0.value_at(c.wet.0.pos + n as u32);
-                let g = 1.0 + w * (gain - 1.0);
+                let g = level(reduction, n);
                 if g != 1.0 {
                     for leg in 0..legs {
                         buf[leg * frames + n] *= g;
@@ -693,8 +738,6 @@ impl Comp {
         }
         self.y = y;
         self.interval = iv;
-        self.makeup.advance(frames);
-        self.wet.0.advance(frames);
     }
 
     /// Moves the switch and makeup ramps on. The smoothed gain stays as
