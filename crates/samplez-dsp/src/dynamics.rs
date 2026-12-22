@@ -1862,6 +1862,82 @@ mod tests {
         }
     }
 
+    /// Fails where `y` moves by more than one step of a linear ramp of
+    /// `len` samples between the levels `from` and `to`, from the sample
+    /// before `at` to the one after the ramp.
+    fn assert_no_step(y: &[f32], at: usize, len: usize, from: f32, to: f32) {
+        let whole = (f64::from(to) - f64::from(from)).abs();
+        assert!(whole > 0.0005, "the change moves {whole}");
+        let bound = whole / len as f64 * 1.001 + 8.0 * f64::from(f32::EPSILON) * whole;
+        for n in at - 1..at + len {
+            let step = (f64::from(y[n + 1]) - f64::from(y[n])).abs();
+            assert!(step <= bound, "sample {n}: steps {step} > {bound}");
+        }
+    }
+
+    /// Switching a closed gate off ramps its gain from the floor to 1
+    /// over the ramp's length, from any sample, and the bits do not
+    /// depend on the blocks, one of which the ramp ends inside.
+    #[test]
+    fn switching_a_closed_gate_off_ramps_without_a_step() {
+        let len = 480;
+        let x = vec![db_to_gain(-60.0); 48_000 + 2400];
+        let at = 48_000 + 203;
+        for attack_ms in [0.1, 1.0] {
+            let p = GateParams {
+                attack_ms,
+                ..gate(-40.0, 20.0)
+            };
+            let runs = [48, 5, 1000].map(|b| {
+                let mut g = Gate::new();
+                g.set(&p, 0);
+                let mut y = run(|b| g.process(b, 1, b.len()), &x[..at], b);
+                g.set(
+                    &GateParams {
+                        enabled: false,
+                        ..p
+                    },
+                    len as u32,
+                );
+                y.extend(run(|b| g.process(b, 1, b.len()), &x[at..], b));
+                y
+            });
+            assert!(runs.iter().all(|r| r == &runs[0]), "blocks differ");
+            let y = &runs[0];
+            let closed = x[0] * db_to_gain(-20.0);
+            assert!((y[at - 1] / closed - 1.0).abs() < 1.0e-3, "not closed");
+            assert_eq!(y[at + len..], x[at + len..], "after the ramp");
+            assert_no_step(y, at, len, y[at - 1], x[0]);
+        }
+    }
+
+    /// A change of the makeup alone, the switch at rest, ramps over the
+    /// ramp's length from any sample: the output is the old makeup's
+    /// before it and the new one's after, and the bits do not depend on
+    /// the blocks.
+    #[test]
+    fn a_makeup_change_ramps_without_a_step() {
+        let len = 480;
+        let x = vec![db_to_gain(-6.0); 48_000 + 2400];
+        let at = 48_000 + 203;
+        for attack in [0.1, 1.0] {
+            let p = heavy(attack, 0.0, 1.0);
+            let q = CompParams {
+                makeup_db: 0.0,
+                ..p
+            };
+            let runs = [48, 5, 1000].map(|b| run_comp(&p, &[(at, q)], len as u32, &x, 1, b));
+            assert!(runs.iter().all(|r| r == &runs[0]), "blocks differ");
+            let y = &runs[0];
+            let before = run_comp(&p, &[], 0, &x, 1, 48);
+            let after = run_comp(&q, &[], 0, &x, 1, 48);
+            assert_eq!(y[len..at], before[len..at], "before the change");
+            assert_ne!(y[at], after[at], "at the new makeup at once");
+            assert_eq!(y[at + len..], after[at + len..], "after the ramp");
+            assert_no_step(y, at, len, before[at], after[at]);
+        }
+    }
+
     /// The mix adds no latency: an impulse comes out at its own sample
     /// and nowhere else at every mix, and on programme the output lines
     /// up with the input, the cross-correlation peaking at lag 0.
