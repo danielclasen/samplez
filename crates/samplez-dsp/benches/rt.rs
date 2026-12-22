@@ -31,7 +31,11 @@ const B: usize = 48;
 const INPUTS: usize = 64;
 const OUTPUTS: usize = 96;
 
+/// With `SAMPLEZ_HALF_LIMITS` set half of `ir`, which every benchmark
+/// exceeds unless its counter is off.
 fn limit(ir: u64) -> LibraryBenchmarkConfig {
+    let half = std::env::var_os("SAMPLEZ_HALF_LIMITS").is_some();
+    let ir = if half { ir / 2 } else { ir };
     let mut c = LibraryBenchmarkConfig::default();
     c.tool(Callgrind::default().hard_limits([(EventKind::Ir, ir)]));
     c

@@ -428,7 +428,19 @@ jobs:
                 engine::tests::a_handover_the_rt_thread_passed_is_refused; do
                 grep -qx "test $t ... ok" rtsan.log || { echo "$t did not pass" >&2; exit 1; }
               done
-              cargo bench --locked -p samplez -p samplez-dsp -p samplez-mxl --bench rt
+              benches="-p samplez -p samplez-dsp -p samplez-mxl --bench rt"
+              cargo bench --locked $benches
+              # A bench whose counter is off passes any limit: at half its
+              # limit every bench of the three crates has to fail.
+              SAMPLEZ_HALF_LIMITS=1 cargo bench --locked --no-fail-fast $benches \
+                > half.log 2>&1 || true
+              if [ "$(grep -c "Regressed. 0 without regressions" half.log)" != 3 ]; then
+                cat half.log
+                echo "benches that count less than half their limit:" >&2
+                # The others are named twice, in the run and as regressed.
+                grep -oE "rt::[^ ]+ [^ :]+:" half.log | sort | uniq -u >&2
+                exit 1
+              fi
             '
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         name: Clean the workspace crates out of the cache

@@ -74,7 +74,9 @@ hold that:
   delay lines, duck detectors, input meters and the gap decision, a
   skip's metering, the core's matrix and detector copies, a duck batch,
   history stores and an output commit. A limit is the count measured in
-  the builder image plus 10%.
+  the builder image plus 10%. With `SAMPLEZ_HALF_LIMITS` set the limits
+  are halved; CI fails when a benchmark passes then, as its counter is
+  off or its limit far too high.
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/w" -w /w \
