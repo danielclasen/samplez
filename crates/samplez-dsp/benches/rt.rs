@@ -31,7 +31,11 @@ const B: usize = 48;
 const INPUTS: usize = 64;
 const OUTPUTS: usize = 96;
 
+/// With `SAMPLEZ_HALF_LIMITS` set half of `ir`, which every benchmark
+/// exceeds unless its counter is off.
 fn limit(ir: u64) -> LibraryBenchmarkConfig {
+    let half = std::env::var_os("SAMPLEZ_HALF_LIMITS").is_some();
+    let ir = if half { ir / 2 } else { ir };
     let mut c = LibraryBenchmarkConfig::default();
     c.tool(Callgrind::default().hard_limits([(EventKind::Ir, ir)]));
     c
@@ -368,6 +372,11 @@ fn limiter(
     (limiters, buf, scratch)
 }
 
+/// The first index of the delays' block, past their 100 ms: a settled
+/// tap reads its ring a block at once and both taps of a crossfade read
+/// stored samples.
+const DELAYS_AT: u64 = 9600;
+
 /// 64 mono delays of 100 ms, settled or crossfading to 50 ms.
 fn delays(fading: bool) -> (Vec<Delay>, PlanarBuffer) {
     let mut v = Vec::new();
@@ -376,11 +385,11 @@ fn delays(fading: bool) -> (Vec<Delay>, PlanarBuffer) {
         assert!(d.set(0, 4800));
         let mut block = vec![0.0; B];
         // Up to the block measured.
-        for k in 0..40 {
-            d.process(k * B as u64, &mut block, B);
+        for at in (0..DELAYS_AT).step_by(B) {
+            d.process(at, &mut block, B);
         }
         if fading {
-            assert!(d.set(1920, 2400));
+            assert!(d.set(DELAYS_AT, 2400));
         }
         v.push(d);
     }
@@ -392,7 +401,7 @@ fn delays(fading: bool) -> (Vec<Delay>, PlanarBuffer) {
 #[bench::fading(args = (true,), setup = delays, config = limit(DELAYS_FADING))]
 fn delay((mut delays, mut buf): (Vec<Delay>, PlanarBuffer)) -> (Vec<Delay>, PlanarBuffer) {
     for (c, d) in delays.iter_mut().enumerate() {
-        d.process(1920, black_box(buf.channel_mut(c)), B);
+        d.process(DELAYS_AT, black_box(buf.channel_mut(c)), B);
     }
     (delays, buf)
 }
@@ -597,7 +606,7 @@ fn setup_history() -> (Started, Vec<History>, PlanarBuffer) {
 const CORE_COPY: u64 = 31_700;
 const DUCK_METERED: u64 = 409_172;
 const DUCK_IDLE: u64 = 4_002;
-const DUCK_COPY: u64 = 22_310;
+const DUCK_COPY: u64 = 22_277;
 const HISTORY_BLOCK: u64 = 43_926;
 const MATRIX_SCALAR: u64 = 8_306_000;
 const MATRIX_AVX2: u64 = 1_051_000;
@@ -619,8 +628,8 @@ const STRIPS_SETTLED_FAST: u64 = 1_273_161;
 const DUCK: u64 = 407_817;
 const LIMITERS_ON: u64 = 655_232;
 const LIMITERS_OFF: u64 = 142_320;
-const DELAYS_SETTLED: u64 = 327_763;
-const DELAYS_FADING: u64 = 458_989;
+const DELAYS_SETTLED: u64 = 93_824;
+const DELAYS_FADING: u64 = 540_089;
 const DUCK_ADVANCE: u64 = 4_065;
 const TONE_SETTLED: u64 = 10_925;
 const TONE_CROSSFADING: u64 = 16_535;

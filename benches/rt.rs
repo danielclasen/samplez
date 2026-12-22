@@ -52,7 +52,11 @@ const CAP: usize = 20;
 /// A block whose start is a page boundary.
 const K0: u64 = 192_000;
 
+/// With `SAMPLEZ_HALF_LIMITS` set half of `ir`, which every benchmark
+/// exceeds unless its counter is off.
 fn limit(ir: u64) -> LibraryBenchmarkConfig {
+    let half = std::env::var_os("SAMPLEZ_HALF_LIMITS").is_some();
+    let ir = if half { ir / 2 } else { ir };
     let mut c = LibraryBenchmarkConfig::default();
     c.tool(Callgrind::default().hard_limits([(EventKind::Ir, ir)]));
     c
@@ -441,7 +445,7 @@ fn strip_skip((mut strips, _): (Vec<Strip>, Vec<f32>)) -> Vec<Strip> {
 
 const STRIPS_AT_REST: u64 = 51_995;
 const STRIPS_RAMPING: u64 = 4_907_976;
-const STRIPS_NO_DYNAMICS: u64 = 1_986_024;
+const STRIPS_NO_DYNAMICS: u64 = 1_980_674;
 const STRIP_ENTRIES: u64 = 48_961;
 const STRIP_SKIP: u64 = 13_005;
 
@@ -769,16 +773,10 @@ const DIFF_BLOCK_48: u64 = 465_600;
 // Raised from 4,030,452 with the duck entries: an entry list now holds
 // two more variants with heap data, a duck group's keys and parameters,
 // and dropping the 153,600 entries of this diff checks them, 3
-// instructions an entry (4,124,172 measured).
+// instructions an entry (4,403,555 measured).
 const DIFF_BLOCK_1024: u64 = 4_536_590;
 const DIFF_STEREO_64X56: u64 = 374_284;
 
-// Raised from 451,896 by the duck_copy limit of samplez-dsp, 22,310, not
-// to measured plus 10 %: 453,474 measured, 4.6 % below the limit. That
-// is about 42,600 over the 410,800 measured before, twice duck_copy's
-// 20,300: the fill now copies the eight cold detectors into the core,
-// aligns them and fades in through the ducked path. Callgrind counts are
-// deterministic, so the smaller margin holds.
 const FILL_BLOCK_48: u64 = 302_009;
 const FILL_BLOCK_1024: u64 = 5_946_152;
 
@@ -833,8 +831,8 @@ fn slice_correlated() -> samplez::bench::Slice {
     slice_setup(true)
 }
 
-// Measured 485,469 and 512,541: the cross terms of 48 outputs cost
-// 27,072 instructions in the block that ends a slice.
+// Measured 486,142 and 514,510: the cross terms of 48 outputs cost
+// 28,368 instructions in the block that ends a slice.
 const SLICE_PLAIN: u64 = 534_016;
 const SLICE_CORRELATED: u64 = 563_796;
 
@@ -897,19 +895,19 @@ fn inputs_tp_on() -> samplez::bench::Slice {
     inputs_setup((true, 64), false, true)
 }
 
-// Measured 380,424 and 690,760: the copies and the pre-strip meters of
-// 64 stereo inputs cost 310,336 instructions in the block that ends a
-// slice, about 2,425 an input.
+// Measured 381,220 and 692,004: the copies and the pre-strip meters of
+// 64 stereo inputs cost 310,784 instructions in the block that ends a
+// slice, about 2,428 a leg.
 const INPUTS_PLAIN: u64 = 418_467;
 const INPUTS_PRE_STRIP: u64 = 759_836;
-// Measured 389,253, 8,896 above `plain` (380,357 in the same run): the
+// Measured 390,116, 8,896 above `plain`: the
 // copies into the pre-strip rows and the 256 coefficients they add.
 const INPUTS_PRE_STRIP_ROWS: u64 = 428_179;
-// Measured 554,229, 555,765, 797,589 and 1,039,413 with every input's
-// true peak metered: 64 pre-strip meters switched off cost 1,536 more
-// than inputs without one, 0.28 %, and each one on about 7,560.
-const INPUTS_TP_PLAIN_MEASURED: u64 = 554_229;
-const INPUTS_TP_PLAIN: u64 = 609_652;
+// Measured 552,740, 554,213, 794,853 and 1,035,492 with every input's
+// true peak metered: 64 pre-strip meters switched off cost 1,473 more
+// than inputs without one, 0.27 %, and each one on about 7,520.
+const INPUTS_TP_PLAIN_MEASURED: u64 = 552_740;
+const INPUTS_TP_PLAIN: u64 = 608_014;
 const INPUTS_TP_OFF: u64 = INPUTS_TP_PLAIN_MEASURED + INPUTS_TP_PLAIN_MEASURED / 100;
 const INPUTS_TP_HALF: u64 = 877_348;
 const INPUTS_TP_ON: u64 = 1_143_355;
@@ -942,11 +940,9 @@ fn outputs_processed() -> samplez::bench::Outputs {
     outputs_setup(true)
 }
 
-// Measured 614,039 and 1,435,127. The limiter-only block measured
-// 613,421 before outputs could have a strip or a delay line: an output
-// that opts into neither costs about 19 instructions more for the checks.
+// Measured 601,102 and 1,435,086.
 const OUTPUTS_LIMITER_ONLY: u64 = 661_213;
-const OUTPUTS_PROCESSED: u64 = 1_578_640;
+const OUTPUTS_PROCESSED: u64 = 1_578_595;
 
 library_benchmark_group!(name = outputs, benchmarks = [output_block]);
 

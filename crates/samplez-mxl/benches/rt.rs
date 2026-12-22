@@ -25,7 +25,11 @@ const FLOW: &str = "7fbec3b1-1b0f-417d-9059-8b94a47197ed";
 /// Far from 0, so that a gap below it does not reach index 0.
 const K0: u64 = 4_000_000;
 
+/// With `SAMPLEZ_HALF_LIMITS` set half of `ir`, which every benchmark
+/// exceeds unless its counter is off.
 fn limit(ir: u64) -> LibraryBenchmarkConfig {
+    let half = std::env::var_os("SAMPLEZ_HALF_LIMITS").is_some();
+    let ir = if half { ir / 2 } else { ir };
     let mut c = LibraryBenchmarkConfig::default();
     c.tool(Callgrind::default().hard_limits([(EventKind::Ir, ir)]));
     c
