@@ -216,6 +216,35 @@ impl Set {
         }
     }
 
+    /// Waits until every replica had a report answered by each of its peers.
+    async fn reports_answered(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut missing = Vec::new();
+            for id in 1..=3 {
+                let samples = self.replica(id).replica_metrics();
+                for peer in (1..=3u64).filter(|&peer| peer != id) {
+                    let labels = [("node", peer.to_string()), ("le", "+Inf".to_owned())];
+                    if !samples.iter().any(|m| {
+                        m.name == "samplez_replica_peer_reports_answered_total"
+                            && m.labels == labels
+                            && m.value >= 1.0
+                    }) {
+                        missing.push((id, peer));
+                    }
+                }
+            }
+            if missing.is_empty() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no report answered in 30 s, as (from, to): {missing:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn applied(&self, index: u64) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while self.nodes.values().any(|n| n.replica.revision() < index) {
@@ -602,8 +631,8 @@ async fn the_exposition_carries_report_timeouts_and_dials_per_peer() {
             .unwrap();
     }
     let leader = set.leader().await;
-    // Reports flow every 2 ms once contact runs.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The leader has also decoded reports once its peers' are answered.
+    set.reports_answered().await;
     let samples = set.replica(leader).replica_metrics();
     let find = |name: &str, labels: &[(&str, String)]| {
         samples
