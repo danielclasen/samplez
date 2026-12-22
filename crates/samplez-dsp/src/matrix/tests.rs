@@ -22,6 +22,8 @@ fn a_fade_in_replaces_every_coefficient_from_silence() {
     m.advance(60);
     assert_eq!((m.gain(0, 0), m.gain(1, 1), m.gain(2, 0)), (0.25, 1.0, 0.5));
     assert!(!m.fade_in(&[0.0; 6], 100));
+    // A matrix without outputs has no row to fill.
+    assert!(!Matrix::new(2, 0).fade_in(&[], 100));
     assert_eq!(m.gain(1, 1), 0.0);
 }
 
