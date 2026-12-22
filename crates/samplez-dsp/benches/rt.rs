@@ -461,17 +461,20 @@ fn detectors() -> (Vec<Detector>, PlanarBuffer, Vec<f32>) {
     (v, signal(INPUTS), vec![0.0; B])
 }
 
+/// The keys of detector `g`. A closure written in a benchmark carries the
+/// benchmark's path in its type, so a function generic over it matches
+/// the pattern Callgrind toggles collection at, and goes uncounted.
+fn keys<'a>(buf: &'a PlanarBuffer, g: usize) -> impl Fn(usize, usize) -> &'a [f32] {
+    move |k, _| black_box(buf.channel(g * MAX_KEYS + k))
+}
+
 #[library_benchmark]
 #[bench::block(setup = detectors, config = limit(DUCK))]
 fn duck(
     (mut detectors, buf, mut envelope): (Vec<Detector>, PlanarBuffer, Vec<f32>),
 ) -> (Vec<Detector>, PlanarBuffer, Vec<f32>) {
     for (g, d) in detectors.iter_mut().enumerate() {
-        d.process(
-            B,
-            |k, _| black_box(buf.channel(g * MAX_KEYS + k)),
-            &mut envelope,
-        );
+        d.process(B, keys(&buf, g), &mut envelope);
     }
     (detectors, buf, envelope)
 }
@@ -514,11 +517,7 @@ fn duck_metered(
     (mut detectors, buf, mut envelope): (Vec<Detector>, PlanarBuffer, Vec<f32>),
 ) -> (Vec<Detector>, PlanarBuffer, Vec<f32>) {
     for (g, d) in detectors.iter_mut().enumerate() {
-        black_box(d.process_metered(
-            B,
-            |k, _| black_box(buf.channel(g * MAX_KEYS + k)),
-            &mut envelope,
-        ));
+        black_box(d.process_metered(B, keys(&buf, g), &mut envelope));
     }
     (detectors, buf, envelope)
 }
