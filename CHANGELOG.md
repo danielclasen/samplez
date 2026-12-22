@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.30.0](https://github.com/danielclasen/samplez/compare/v0.29.0...v0.30.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** samplez::blocks takes rtrb 0.4 producers, so a consumer moves rtrb with it.
+
+### Bug Fixes
+
+* **deps:** update rust crates ([#225](https://github.com/danielclasen/samplez/issues/225)) ([3a65dc9](https://github.com/danielclasen/samplez/commit/3a65dc99c9cb253d0d3a647d5c842fd92c0db33a))
+
+
+### Performance Improvements
+
+* **dsp:** spend fewer instructions on matrix fills, scalar true-peak metering, input delays, bypassed limiters and settled strips ([dcc32fa](https://github.com/danielclasen/samplez/commit/dcc32faa512b2e82f6774f368635be16edda933d))
+
 ## [0.29.0](https://github.com/danielclasen/samplez/compare/v0.28.4...v0.29.0) (2026-12-22)
 
 
