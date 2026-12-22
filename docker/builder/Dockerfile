@@ -47,7 +47,7 @@ FROM debian:trixie-20261123@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d559
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 # renovate: datasource=rust-version depName=rust
-ARG RUST_VERSION=1.96.0
+ARG RUST_VERSION=1.100.1
 # RUSTUP_SHA256 is the sha256 of rustup-init at RUSTUP_VERSION, from
 # rustup-init.sha256 beside it; a version bump replaces both.
 # renovate: datasource=github-tags depName=rust-lang/rustup
