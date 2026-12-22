@@ -4249,30 +4249,24 @@ impl Rt {
                         resets: false,
                     },
                 };
-                for n in 0..h.strips.len() {
-                    let (slot, param) = h.strips[n];
+                for &(slot, param) in &h.strips {
                     self.set_strip(e, slot, param);
                 }
-                for n in 0..h.out_strips.len() {
-                    let (output, param) = h.out_strips[n];
+                for &(output, param) in &h.out_strips {
                     self.set_output_strip(e, output, param);
                 }
-                for n in 0..h.limiters.len() {
-                    let (output, params) = h.limiters[n];
+                for &(output, params) in &h.limiters {
                     self.set_limiter(e, output, params);
                 }
-                for n in 0..h.delays.len() {
-                    let (slot, samples) = h.delays[n];
+                for &(slot, samples) in &h.delays {
                     self.set_delay(e, slot, samples);
                 }
-                for n in 0..h.out_delays.len() {
-                    let (output, samples) = h.out_delays[n];
+                for &(output, samples) in &h.out_delays {
                     self.set_output_delay(e, output, samples);
                 }
                 // A product state's tone ramps replace the generators',
                 // checked off the RT thread.
-                for n in 0..h.tones.len() {
-                    let (slot, ramps) = h.tones[n];
+                for &(slot, ramps) in &h.tones {
                     let resumed = (self.slots[slot].tone.as_mut()).is_some_and(|t| t.resume(ramps));
                     if !resumed {
                         add(&self.counters.strip_refused, 1);

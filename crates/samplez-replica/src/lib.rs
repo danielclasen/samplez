@@ -114,6 +114,10 @@ pub struct RaftRpcs {
     heard: Heard,
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is the one openraft's API returns"
+)]
 impl RaftRpcs {
     /// An AppendEntries; one answered with anything but a higher vote
     /// took the sender's vote.

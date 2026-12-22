@@ -894,8 +894,10 @@ fn unhex(hex: &str) -> Option<Vec<u8>> {
         return None;
     }
     bytes
-        .chunks_exact(2)
-        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[hi, lo]| Some(digit(hi)? << 4 | digit(lo)?))
         .collect()
 }
 

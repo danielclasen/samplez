@@ -357,11 +357,11 @@ fn limiter(
     (mut limiters, mut buf, mut scratch): (Vec<Limiter>, PlanarBuffer, Vec<f32>),
 ) -> (Vec<Limiter>, PlanarBuffer, Vec<f32>) {
     for (o, l) in limiters.iter_mut().enumerate() {
-        for (c, leg) in scratch.chunks_exact_mut(B).enumerate() {
+        for (c, leg) in scratch.as_chunks_mut::<B>().0.iter_mut().enumerate() {
             leg.copy_from_slice(&buf.channel(2 * o + c)[..B]);
         }
         l.process(B as u64, black_box(&mut scratch), B);
-        for (c, leg) in scratch.chunks_exact(B).enumerate() {
+        for (c, leg) in scratch.as_chunks::<B>().0.iter().enumerate() {
             buf.channel_mut(2 * o + c)[..B].copy_from_slice(leg);
         }
     }

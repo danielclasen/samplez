@@ -188,8 +188,10 @@ mod span_bits {
             return None;
         }
         let leg: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_bits(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_bits(u32::from_le_bytes(b)))
             .collect();
         // The canonical form only: one span has one encoding.
         (encode(&leg) == std::str::from_utf8(text).ok()?).then_some(leg)

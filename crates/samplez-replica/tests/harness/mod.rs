@@ -1458,6 +1458,10 @@ impl Net {
         self.links().delivered
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "the error is the one openraft's network trait takes"
+    )]
     async fn route<E: std::error::Error>(
         &self,
         from: NodeId,

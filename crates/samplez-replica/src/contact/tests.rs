@@ -317,7 +317,7 @@ impl Audio for Engine {
         let step = self.clock.tai_ns() >= self.step_at.load(Ordering::SeqCst);
         Sample {
             own: Own {
-                processed: Some(1).filter(|_| !self.idle.load(Ordering::SeqCst)),
+                processed: (!self.idle.load(Ordering::SeqCst)).then_some(1),
                 clock: ClockFlags {
                     step_fence: step,
                     ..ClockFlags::default()
