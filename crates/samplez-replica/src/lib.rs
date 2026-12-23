@@ -27,6 +27,7 @@ pub mod log_store;
 pub mod membership;
 pub mod net;
 pub mod peer;
+pub mod raft_types;
 pub mod rank;
 pub mod report;
 pub mod resync;
@@ -40,18 +41,17 @@ pub mod verdict;
 pub mod verify;
 pub mod withhold;
 
+use openraft::async_runtime::{Instant as _, WatchReceiver as _};
 use std::collections::{BTreeMap, VecDeque};
-use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use openraft::error::{CheckIsLeaderError, ClientWriteError, RaftError};
-use openraft::network::RaftNetworkFactory;
-use openraft::storage::Adaptor;
-use openraft::{BasicNode, Raft, ServerState};
+use openraft::error::{ClientWriteError, LinearizableReadError, RaftError};
+use openraft::network::{NetSnapshot, RaftNetworkFactory};
+use openraft::{BasicNode, ReadPolicy, ServerState};
 use samplez_service::replica::{Ack, NotApplied, Reason, Resolution};
 use samplez_service::ws::{Delta, Snapshot};
 use samplez_service::{
@@ -66,10 +66,14 @@ use crate::entry::{
     Batch, Body, Command, NodeId, Origin, Outcome, PROTOCOL, Request, Response, SessionKey,
     stamping_index,
 };
-use crate::log_store::Store;
+use crate::log_store::{Machine, Store};
 use crate::membership::{Slot, Voters, slot_of};
 use crate::peer::{
     Forwarded, LinkCounts, PeerClient, PeerReply, PeerRequest, PeerResponse, Refused,
+};
+use crate::raft_types::{
+    AppendError, AppendRequest, AppendResult, Raft, RaftMetrics, Snapshot as RaftSnapshot,
+    SnapshotResponse, Vote, VoteRequest, VoteResponse,
 };
 use crate::state_machine::{Factory, Product};
 
@@ -85,10 +89,10 @@ openraft::declare_raft_types!(
 #[derive(Clone, Default)]
 struct Heard(Arc<Mutex<Option<Taken>>>);
 
-type Taken = (openraft::Vote<NodeId>, Instant);
+type Taken = (Vote, Instant);
 
 impl Heard {
-    fn took(&self, vote: openraft::Vote<NodeId>) {
+    fn took(&self, vote: Vote) {
         if vote.committed {
             *self.0.lock().expect("heard lock poisoned") = Some((vote, Instant::now()));
         }
@@ -96,7 +100,7 @@ impl Heard {
 
     /// Whether the last one accepted carried `vote` and lies within
     /// `lease`: a record of another leader or term does not count.
-    fn within(&self, vote: &openraft::Vote<NodeId>, lease: Duration) -> bool {
+    fn within(&self, vote: &Vote, lease: Duration) -> bool {
         self.0
             .lock()
             .expect("heard lock poisoned")
@@ -110,7 +114,7 @@ impl Heard {
 /// request to these, so the replica records the leader it accepted.
 #[derive(Clone)]
 pub struct RaftRpcs {
-    raft: Raft<TypeConfig>,
+    raft: Raft,
     heard: Heard,
 }
 
@@ -123,30 +127,27 @@ impl RaftRpcs {
     /// took the sender's vote.
     pub async fn append_entries(
         &self,
-        rpc: openraft::raft::AppendEntriesRequest<TypeConfig>,
-    ) -> Result<openraft::raft::AppendEntriesResponse<NodeId>, RaftError<NodeId>> {
+        rpc: AppendRequest,
+    ) -> Result<AppendResult, raft_types::RaftError> {
         let vote = rpc.vote;
         let reply = self.raft.append_entries(rpc).await;
         if reply
             .as_ref()
-            .is_ok_and(|r| !matches!(r, openraft::raft::AppendEntriesResponse::HigherVote(_)))
+            .is_ok_and(|r| !matches!(r, Err(AppendError::HigherVote(_))))
         {
             self.heard.took(vote);
         }
         reply
     }
 
-    /// An InstallSnapshot chunk; one answered with the sender's vote took
+    /// A leader's whole snapshot; one answered with the sender's vote took
     /// it.
     pub async fn install_snapshot(
         &self,
-        rpc: openraft::raft::InstallSnapshotRequest<TypeConfig>,
-    ) -> Result<
-        openraft::raft::InstallSnapshotResponse<NodeId>,
-        RaftError<NodeId, openraft::error::InstallSnapshotError>,
-    > {
-        let vote = rpc.vote;
-        let reply = self.raft.install_snapshot(rpc).await;
+        vote: Vote,
+        snapshot: RaftSnapshot,
+    ) -> Result<SnapshotResponse, raft_types::Fatal> {
+        let reply = self.raft.install_full_snapshot(vote, snapshot).await;
         if reply.as_ref().is_ok_and(|r| r.vote == vote) {
             self.heard.took(vote);
         }
@@ -155,10 +156,7 @@ impl RaftRpcs {
 
     /// A vote request; it records nothing, since a candidate's vote is no
     /// leader's.
-    pub async fn vote(
-        &self,
-        rpc: openraft::raft::VoteRequest<NodeId>,
-    ) -> Result<openraft::raft::VoteResponse<NodeId>, RaftError<NodeId>> {
+    pub async fn vote(&self, rpc: VoteRequest) -> Result<VoteResponse, raft_types::RaftError> {
         self.raft.vote(rpc).await
     }
 }
@@ -190,7 +188,7 @@ pub const MAX_APPEND_BYTES: usize = 4 * MAX_ENTRY_BYTES;
 /// The timers of raft's elections and heartbeats, as the chart sets them
 /// (`replica.raft`).
 ///
-/// openraft 0.9.26 gives every AppendEntries the heartbeat interval to
+/// openraft gives every AppendEntries the heartbeat interval to
 /// complete and has no timeout of its own for it, so `heartbeat` is also
 /// the AppendEntries timeout. A follower campaigns after `election_max`
 /// (openraft's leader lease) plus a draw from `election_min` up to
@@ -259,8 +257,7 @@ pub fn raft_config(cluster: &str) -> openraft::Config {
 }
 
 /// openraft's configuration with `timing` and the rest as the chart pins
-/// it: openraft's 0.9.26 defaults, so the figures do not move with a
-/// dependency update; and [`MAX_PAYLOAD_ENTRIES`], which
+/// it, so the figures do not move with a dependency update; and [`MAX_PAYLOAD_ENTRIES`], which
 /// [`MAX_APPEND_BYTES`] bounds further.
 ///
 /// # Errors
@@ -278,8 +275,8 @@ pub fn raft_config_with(cluster: &str, timing: &RaftTiming) -> Result<openraft::
         // Entries kept behind a snapshot when the log is purged, in
         // batches of one: a follower a little behind catches up from the
         // log, and a purge stays clear of entries replication is still
-        // sending. openraft 0.9's defaults, pinned so a dependency bump
-        // cannot move them; 0 only in tests.
+        // sending. Pinned so a dependency bump cannot move them; 0 only
+        // in tests.
         max_in_snapshot_log_to_keep: 1000,
         purge_batch_size: 1,
         ..openraft::Config::default()
@@ -363,7 +360,7 @@ pub(crate) struct Shared {
     marking: AtomicBool,
     /// [`state_machine::StateMachine::protocol`] as applied here.
     protocol: Box<dyn Fn() -> u32 + Send + Sync>,
-    raft: Raft<TypeConfig>,
+    raft: Raft,
     peers: Arc<dyn PeerClient>,
     /// The longest a leader goes without a quorum, and a follower without
     /// its leader, before it counts the quorum as lost: the election
@@ -386,6 +383,8 @@ pub(crate) struct Shared {
     /// InstallSnapshot from ([`RaftRpcs`]).
     heard: Heard,
     status: Mutex<Option<String>>,
+    /// The snapshot the leader is sending over the peer listener.
+    incoming: Mutex<net::Incoming>,
     reconcile: Notify,
     /// Side reports and the contact fence, once started.
     contact: OnceLock<Arc<contact::Contact>>,
@@ -512,6 +511,7 @@ impl<P: Product> Replica<P> {
     ) -> Result<Replica<P>, Error>
     where
         N: RaftNetworkFactory<TypeConfig>,
+        N::Network: NetSnapshot<TypeConfig, SnapshotData = Vec<u8>>,
     {
         let store = Store::open(dir, factory, settings.limits)?;
         Replica::with_store(settings, raft, store, network, peers, estimate).await
@@ -531,16 +531,16 @@ impl<P: Product> Replica<P> {
     ) -> Result<Replica<P>, Error>
     where
         N: RaftNetworkFactory<TypeConfig>,
+        N::Network: NetSnapshot<TypeConfig, SnapshotData = Vec<u8>>,
     {
         lock_watch::start_watchdog(lock_watch::HELD_LIMIT);
         let raft_config = Arc::new(raft.validate().map_err(Error::raft)?);
-        let (log, state_machine) = Adaptor::new(store.clone());
         let raft = Raft::new(
             settings.id,
             raft_config.clone(),
             network,
-            log,
-            state_machine,
+            store.clone(),
+            Machine::new(store.clone()),
         )
         .await
         .map_err(Error::raft)?;
@@ -591,6 +591,7 @@ impl<P: Product> Replica<P> {
             counted: AtomicBool::new(false),
             heard: Heard::default(),
             status: Mutex::default(),
+            incoming: Mutex::default(),
             reconcile: Notify::new(),
             contact: OnceLock::new(),
             receipts: Mutex::default(),
@@ -626,7 +627,7 @@ impl<P: Product> Replica<P> {
     /// The replica's raft. A network delivers other replicas' RPCs through
     /// [`Replica::rpcs`], not through this: an AppendEntries delivered here
     /// leaves no record of the leader, so no leader counts the replica.
-    pub fn raft(&self) -> &Raft<TypeConfig> {
+    pub fn raft(&self) -> &Raft {
         &self.shared.raft
     }
 
@@ -643,8 +644,18 @@ impl<P: Product> Replica<P> {
         &self.store
     }
 
-    /// Why the replica is not part of a set yet, when it is not.
+    /// Why the replica is not part of a set yet, when it is not. Peers of
+    /// another [`net::RAFT_VERSION`] come first: no other advice helps
+    /// while they run.
     pub fn status(&self) -> Option<String> {
+        let refusing = self.shared.peers.refusing();
+        if !refusing.is_empty() {
+            return Some(format!(
+                "another raft version runs at {}: neither takes part in the other's set; stop \
+                 every replica, then start all of them on one version",
+                refusing.join(", ")
+            ));
+        }
         self.shared
             .status
             .lock()
@@ -654,7 +665,9 @@ impl<P: Product> Replica<P> {
 
     /// Orders an entry the replica set decides on rather than a client,
     /// behind every command submitted before it; a generation-needing
-    /// entry behind the earlier generation-needing ones only. A product
+    /// entry behind the earlier generation-needing ones only. On a replica
+    /// that does not lead, only a [`Body::LeaseRenew`] reaches the leader;
+    /// any other body is the leader's to decide and is dropped. A product
     /// that drives an engine owns every input's flow: a `Route` or
     /// `MasterEnable` for it is refused.
     ///
@@ -804,8 +817,8 @@ impl<P: Product> Replica<P> {
         shared.quiescing.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + bound;
         let mut settled = false;
-        while shared.raft.metrics().borrow().state == ServerState::Leader {
-            let metrics = shared.raft.metrics().borrow().clone();
+        while shared.raft.metrics().borrow_watched().state == ServerState::Leader {
+            let metrics = shared.raft.metrics().borrow_watched().clone();
             let last = metrics.last_log_index.unwrap_or(0);
             let committed = metrics.last_applied.is_some_and(|id| id.index >= last);
             let held = metrics
@@ -920,14 +933,16 @@ impl<P: Product> Replica<P> {
             PeerRequest::Member => Ok(PeerResponse::Member(
                 shared.raft.is_initialized().await.unwrap_or(false),
             )),
-            PeerRequest::ReadIndex => match shared.raft.get_read_log_id().await {
-                Ok((read, _)) => Ok(PeerResponse::ReadIndex(read.map_or(0, |id| id.index))),
-                Err(RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(_))) => {
-                    Err(Refused::CutOff)
+            PeerRequest::ReadIndex => {
+                match shared.raft.get_read_log_id(ReadPolicy::ReadIndex).await {
+                    Ok((read, _)) => Ok(PeerResponse::ReadIndex(read.index())),
+                    Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(_))) => {
+                        Err(Refused::CutOff)
+                    }
+                    Err(RaftError::APIError(_)) => Err(Refused::NotLeader),
+                    Err(e) => Err(unavailable(&e)),
                 }
-                Err(RaftError::APIError(_)) => Err(Refused::NotLeader),
-                Err(e) => Err(unavailable(&e)),
-            },
+            }
         }
     }
 
@@ -999,7 +1014,7 @@ impl Shared {
         // log and it cannot decode the marker, nor install a snapshot of a
         // log past it (`snapshot::StoredSnapshot`). From its first report
         // on it shuts the gate.
-        let members = contact::Members::of(&self.raft.metrics().borrow());
+        let members = contact::Members::of(&self.raft.metrics().borrow_watched());
         if let Some(blocker) = contact.protocol_blocker(&members) {
             tracing::debug!(?blocker, "protocol gate shut: no generation flag");
             return None;
@@ -1081,11 +1096,11 @@ impl Shared {
 
     /// Leader and not quiescing: orders what it is given.
     fn leads(&self) -> bool {
-        self.raft.metrics().borrow().state == ServerState::Leader && !self.quiescing()
+        self.raft.metrics().borrow_watched().state == ServerState::Leader && !self.quiescing()
     }
 
     fn refuse_unless_leading(&self) -> Result<(), Refused> {
-        let state = self.raft.metrics().borrow().state;
+        let state = self.raft.metrics().borrow_watched().state;
         match state {
             ServerState::Leader if self.quiescing() => Err(Refused::Quiescing),
             ServerState::Leader => Ok(()),
@@ -1097,14 +1112,14 @@ impl Shared {
     /// while this replica neither leads nor heard a leader within the
     /// lease, else timed out.
     fn unordered(&self) -> Refused {
-        let metrics = self.raft.metrics().borrow().clone();
+        let metrics = self.raft.metrics().borrow_watched().clone();
         let led = metrics.state == ServerState::Leader || self.leader_heard(&metrics);
         Refused::Unavailable(if led { "timed out" } else { "no leader" }.into())
     }
 
     /// Another replica this one knows as leader, with its address.
     fn leader(&self) -> Option<(NodeId, String)> {
-        let metrics = self.raft.metrics().borrow().clone();
+        let metrics = self.raft.metrics().borrow_watched().clone();
         let leader = metrics
             .current_leader
             .filter(|&id| id != self.settings.id)?;
@@ -1116,12 +1131,22 @@ impl Shared {
         Some((leader, node.addr))
     }
 
+    /// Whether this replica is the only voter: its own quorum.
+    fn sole_voter(&self, metrics: &RaftMetrics) -> bool {
+        let membership = metrics.membership_config.membership();
+        membership.voter_ids().eq([self.settings.id])
+    }
+
     async fn quorum(&self) -> bool {
-        let metrics = self.raft.metrics().borrow().clone();
+        let metrics = self.raft.metrics().borrow_watched().clone();
         match metrics.state {
-            ServerState::Leader => metrics
-                .millis_since_quorum_ack
-                .is_some_and(|ms| u128::from(ms) <= self.lease.as_millis()),
+            // openraft moves the time only when another voter answers.
+            ServerState::Leader => {
+                self.sole_voter(&metrics)
+                    || metrics
+                        .last_quorum_acked
+                        .is_some_and(|at| at.elapsed() <= self.lease)
+            }
             ServerState::Follower | ServerState::Learner => self.leader_heard(&metrics),
             _ => false,
         }
@@ -1132,7 +1157,7 @@ impl Shared {
     /// within the lease. openraft's own vote time does not tell: it also
     /// moves when a vote is adopted from a peer's refusal, which proves no
     /// leader alive.
-    fn leader_heard(&self, metrics: &openraft::RaftMetrics<NodeId, BasicNode>) -> bool {
+    fn leader_heard(&self, metrics: &RaftMetrics) -> bool {
         metrics.vote.committed
             && metrics.current_leader.is_some()
             && self.heard.within(&metrics.vote, self.lease)
@@ -1158,10 +1183,10 @@ impl Shared {
         if !self.quorum().await {
             return Err(ReadIndex::CutOff);
         }
-        if self.raft.metrics().borrow().state == ServerState::Leader {
-            return match self.raft.get_read_log_id().await {
-                Ok((read, _)) => Ok(read.map_or(0, |id| id.index)),
-                Err(RaftError::APIError(CheckIsLeaderError::ForwardToLeader(forward)))
+        if self.raft.metrics().borrow_watched().state == ServerState::Leader {
+            return match self.raft.get_read_log_id(ReadPolicy::ReadIndex).await {
+                Ok((read, _)) => Ok(read.index()),
+                Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(forward)))
                     if forward.leader_id.is_some() =>
                 {
                     Err(ReadIndex::NotLeader)
@@ -1185,6 +1210,10 @@ impl Shared {
     async fn initialize_alone(&self) -> Result<(), String> {
         let own = BTreeMap::from([(self.settings.id, BasicNode::new(&self.settings.addr))]);
         self.raft.initialize(own).await.map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn incoming(&self) -> std::sync::MutexGuard<'_, net::Incoming> {
+        self.incoming.lock().expect("incoming lock poisoned")
     }
 
     fn set_status(&self, status: Option<String>) {
@@ -1255,11 +1284,22 @@ impl Shared {
                     .await
                 {
                     Ok(Ok(_)) => Ok(()),
+                    // Never appended: no quorum within the lease, or
+                    // another leader by now.
+                    Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))))
+                        if Instant::now() + self.heartbeat < deadline =>
+                    {
+                        drop(_proposing);
+                        tokio::time::sleep(self.heartbeat / 10).await;
+                        continue;
+                    }
                     Ok(Err(e)) => Err(unavailable(&e)),
                     Err(_) => Err(Refused::Unavailable("timed out".into())),
                 };
             }
-            if forwarded {
+            // Another leader takes a lease renewal only and decides the
+            // rest itself: waiting here would hold the commands behind.
+            if forwarded || !matches!(body, Body::LeaseRenew(_)) {
                 return Err(self.refusal());
             }
             if let Some((leader, addr)) = self.leader() {
@@ -1326,9 +1366,13 @@ impl Shared {
                     Ok(()) => return,
                     // Leadership moved before the entry committed: route
                     // them again; a copy that commits after all resolves
-                    // as a duplicate.
+                    // as a duplicate. openraft also refuses a write while no
+                    // quorum acknowledged the leader within its lease, and
+                    // its metrics call it the leader still: without a pause
+                    // this would spin until one does.
                     Err(again) => items = again,
                 }
+                tokio::time::sleep(self.heartbeat / 10).await;
                 continue;
             }
             let (forwarded, local): (Vec<Item>, Vec<Item>) =
@@ -1426,9 +1470,11 @@ impl Shared {
         let written = tokio::time::timeout_at(latest, self.raft.client_write(request)).await;
         let outcomes = match written {
             Ok(Ok(written)) => written.data.0,
-            Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => {
-                return Err(items);
-            }
+            // The second one's entry was truncated by the next leader, or
+            // may commit after all: its commands resolve once either way.
+            Ok(Err(RaftError::APIError(
+                ClientWriteError::ForwardToLeader(_) | ClientWriteError::LogEntryDiscarded(_),
+            ))) => return Err(items),
             Ok(Err(e)) => return answer_all(items, unavailable(&e)),
             Err(_) => return answer_all(items, Refused::Unavailable("timed out".into())),
         };
@@ -1667,7 +1713,7 @@ impl<P: Product> ReplicatedState for Replica<P> {
     /// them to the leader once it knows one, else answers
     /// [`Reason::Unavailable`], "no leader", at the write timeout.
     fn replica(&self) -> ReplicaInfo {
-        let metrics = self.shared.raft.metrics().borrow().clone();
+        let metrics = self.shared.raft.metrics().borrow_watched().clone();
         let applied = metrics.last_applied.map_or(0, |id| id.index);
         if !self.ready.load(Ordering::Relaxed) && self.store.caught_up() {
             self.ready.store(true, Ordering::Relaxed);
@@ -1679,7 +1725,7 @@ impl<P: Product> ReplicatedState for Replica<P> {
             && !(witness && self.shared.contact.get().is_some_and(|c| !c.in_contact()));
         let voters: Vec<NodeId> = metrics.membership_config.membership().voter_ids().collect();
         let voter = voters.contains(&self.id());
-        let alone = voters == [self.id()] && metrics.state == ServerState::Leader;
+        let alone = self.shared.sole_voter(&metrics) && metrics.state == ServerState::Leader;
         ReplicaInfo {
             id: self.id().to_string(),
             role: format!("{:?}", metrics.state).to_lowercase(),
@@ -1711,6 +1757,13 @@ impl<P: Product> ReplicatedState for Replica<P> {
             samples
         });
         samples.extend(link_samples(&self.shared.peers.link_counts()));
+        samples.push(ReplicaMetric {
+            name: "samplez_replica_raft_version_refused",
+            help: "Peers that answered as replicas of another raft version.",
+            kind: MetricKind::Gauge,
+            labels: Vec::new(),
+            value: self.shared.peers.refusing().len() as f64,
+        });
         samples
     }
 

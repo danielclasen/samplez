@@ -99,15 +99,16 @@ fn disagreements_are_exposed_by_their_kind() {
     assert_eq!(disagreements(&samples, "no_majority"), 1.0);
 }
 
-use crate::state_machine::tests::Paths;
-use openraft::error::{InstallSnapshotError, RPCError, Unreachable};
-use openraft::network::{RPCOption, RaftNetwork};
-use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+use crate::raft_types::{
+    AppendError, AppendRequest, AppendResult, CommittedLeaderId, Entry, LogId, Membership,
+    RpcError, Snapshot, SnapshotMeta, SnapshotResponse, StreamingError, Vote, VoteRequest,
+    VoteResponse,
 };
-use openraft::storage::RaftStorage;
-use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Membership, Vote};
+use crate::state_machine::tests::Paths;
+use openraft::EntryPayload;
+use openraft::error::{ReplicationClosed, Unreachable};
+use openraft::network::{RPCOption, RaftNetworkV2};
+use openraft::storage::RaftLogStorage;
 use std::path::PathBuf;
 
 const ID: NodeId = 7;
@@ -183,8 +184,8 @@ fn commands_asking_for_other_indexes_take_entries_of_their_own() {
 /// A network that reaches no one; a set of one voter sends nothing.
 struct Nobody;
 
-fn unreachable<E: std::error::Error>() -> RPCError<NodeId, BasicNode, E> {
-    RPCError::Unreachable(Unreachable::new(&std::io::Error::other("nobody")))
+fn unreachable() -> RpcError {
+    RpcError::Unreachable(Unreachable::new(&std::io::Error::other("nobody")))
 }
 
 impl RaftNetworkFactory<TypeConfig> for Nobody {
@@ -194,29 +195,26 @@ impl RaftNetworkFactory<TypeConfig> for Nobody {
     }
 }
 
-impl RaftNetwork<TypeConfig> for Nobody {
+impl RaftNetworkV2<TypeConfig> for Nobody {
+    type SnapshotData = Vec<u8>;
+
     async fn append_entries(
         &mut self,
-        _: AppendEntriesRequest<TypeConfig>,
+        _: AppendRequest,
         _: RPCOption,
-    ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
+    ) -> Result<AppendResult, RpcError> {
         Err(unreachable())
     }
-    async fn install_snapshot(
+    async fn full_snapshot(
         &mut self,
-        _: InstallSnapshotRequest<TypeConfig>,
+        _: Vote,
+        _: Snapshot,
+        _: impl Future<Output = ReplicationClosed> + Send + 'static,
         _: RPCOption,
-    ) -> Result<
-        InstallSnapshotResponse<NodeId>,
-        RPCError<NodeId, BasicNode, RaftError<NodeId, InstallSnapshotError>>,
-    > {
-        Err(unreachable())
+    ) -> Result<SnapshotResponse, StreamingError> {
+        Err(unreachable().into())
     }
-    async fn vote(
-        &mut self,
-        _: VoteRequest<NodeId>,
-        _: RPCOption,
-    ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
+    async fn vote(&mut self, _: VoteRequest, _: RPCOption) -> Result<VoteResponse, RpcError> {
         Err(unreachable())
     }
 }
@@ -329,10 +327,20 @@ async fn a_set_of_one_voter_whose_vote_takes_longer_than_the_tick_to_save_still_
 async fn a_reopened_set_of_one_voter_whose_vote_takes_longer_than_the_tick_to_save_still_leads() {
     let dir = dir("lone-reopened");
     let mut store = open(&dir);
-    let membership = Membership::from(BTreeMap::from([(ID, BasicNode::new("local"))]));
+    let membership = Membership::new(
+        vec![std::collections::BTreeSet::from([ID])],
+        BTreeMap::from([(ID, BasicNode::new("local"))]),
+    )
+    .expect("the voter has a node");
     store
-        .append_to_log([Entry::<TypeConfig> {
-            log_id: LogId::new(CommittedLeaderId::new(0, 0), 0),
+        .append_to_log([Entry {
+            log_id: LogId::new(
+                CommittedLeaderId {
+                    term: 0,
+                    node_id: 0,
+                },
+                0,
+            ),
             payload: EntryPayload::Membership(membership),
         }])
         .await
@@ -393,7 +401,6 @@ fn a_timing_out_of_order_is_refused() {
 /// vote is no leader's.
 #[tokio::test(start_paused = true)]
 async fn a_heard_leader_counts_for_its_own_vote_within_the_lease() {
-    use openraft::Vote;
     let lease = Duration::from_secs(2);
     let heard = Heard::default();
     let leader = Vote::new_committed(3, 1);
@@ -424,46 +431,49 @@ async fn rpcs_record_only_a_vote_the_raft_accepted() {
     let replica = start(open(&dir)).await;
     let rpcs = replica.rpcs();
     let lease = Duration::from_mins(1);
-    let heard = |vote: &Vote<NodeId>| replica.shared.heard.within(vote, lease);
-    let append = |vote: Vote<NodeId>, prev: Option<LogId<NodeId>>| AppendEntriesRequest {
+    let heard = |vote: &Vote| replica.shared.heard.within(vote, lease);
+    let append = |vote: Vote, prev: Option<LogId>| AppendRequest {
         vote,
         prev_log_id: prev,
         entries: Vec::new(),
         leader_commit: None,
     };
     let five = Vote::new_committed(5, 1);
-    let behind = LogId::new(CommittedLeaderId::new(5, 1), 10);
+    let behind = LogId::new(
+        CommittedLeaderId {
+            term: 5,
+            node_id: 1,
+        },
+        10,
+    );
     let reply = rpcs.append_entries(append(five, Some(behind))).await;
     assert!(
-        matches!(reply, Ok(AppendEntriesResponse::Conflict)),
+        matches!(reply, Ok(Err(AppendError::Conflict { .. }))),
         "{reply:?}"
     );
     assert!(heard(&five), "a conflict took the vote");
     let six = Vote::new_committed(6, 2);
     let reply = rpcs.append_entries(append(six, None)).await;
-    assert!(
-        matches!(reply, Ok(AppendEntriesResponse::Success)),
-        "{reply:?}"
-    );
+    assert!(matches!(reply, Ok(Ok(_))), "{reply:?}");
     assert!(heard(&six));
     let four = Vote::new_committed(4, 1);
     let reply = rpcs.append_entries(append(four, None)).await;
     assert!(
-        matches!(reply, Ok(AppendEntriesResponse::HigherVote(_))),
+        matches!(reply, Ok(Err(AppendError::HigherVote(_)))),
         "{reply:?}"
     );
     assert!(
         !heard(&four) && heard(&six),
         "a refused append records nothing"
     );
-    let snapshot = InstallSnapshotRequest {
-        vote: four,
-        meta: openraft::SnapshotMeta::default(),
-        offset: 0,
-        data: Vec::new(),
-        done: true,
+    let snapshot = Snapshot {
+        meta: SnapshotMeta::default(),
+        snapshot: Vec::new(),
     };
-    let reply = rpcs.install_snapshot(snapshot).await.expect("answers");
+    let reply = rpcs
+        .install_snapshot(four, snapshot)
+        .await
+        .expect("answers");
     assert_eq!(reply.vote, six);
     assert!(
         !heard(&four) && heard(&six),
@@ -610,4 +620,378 @@ mod error_messages {
         assert!(!started.is_empty());
         let _ = std::fs::remove_file(&file);
     }
+}
+
+/// Three voters' volume whose saved vote is node 1's as leader of term 3,
+/// which this replica followed.
+async fn followed(dir: &Path) -> Store<Paths> {
+    let mut store = open(dir);
+    let voters = [ID, 1, 2];
+    let membership = Membership::new(
+        vec![voters.into()],
+        BTreeMap::from(voters.map(|id| (id, BasicNode::new(id.to_string())))),
+    )
+    .expect("every voter has a node");
+    store
+        .append_to_log([Entry {
+            log_id: LogId::new(
+                CommittedLeaderId {
+                    term: 0,
+                    node_id: 1,
+                },
+                0,
+            ),
+            payload: EntryPayload::Membership(membership),
+        }])
+        .await
+        .expect("appends");
+    store
+        .save_vote(&Vote::new_committed(3, 1))
+        .await
+        .expect("votes");
+    store
+}
+
+/// A follower that restarts refuses a candidate for the leader lease,
+/// `election_max` from its start, and no longer. A follower campaigns
+/// only after a longer silence, so a restart before the leader is lost
+/// does not delay the next one.
+#[tokio::test(start_paused = true)]
+async fn a_restarted_follower_votes_again_after_the_leader_lease() {
+    let timing = RaftTiming::DEFAULT;
+    let dir = dir("restarted-follower");
+    let replica = start(followed(&dir).await).await;
+    let started = Instant::now();
+    let rpcs = replica.rpcs();
+    let candidate = || {
+        VoteRequest::new(
+            Vote::new(4, 2),
+            Some(LogId::new(
+                CommittedLeaderId {
+                    term: 0,
+                    node_id: 1,
+                },
+                0,
+            )),
+        )
+    };
+    let reply = rpcs.vote(candidate()).await.expect("answers");
+    assert!(!reply.vote_granted, "within the lease: {reply:?}");
+    tokio::time::sleep_until(started + timing.election_max + Duration::from_millis(1)).await;
+    let reply = rpcs.vote(candidate()).await.expect("answers");
+    assert!(reply.vote_granted, "past the lease: {reply:?}");
+    replica.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Another voter that votes for anyone and takes every entry, until cut
+/// off.
+#[derive(Clone, Default)]
+struct Yes {
+    cut: Arc<AtomicBool>,
+}
+
+impl Yes {
+    fn answers<T>(&self, reply: T) -> Result<T, RpcError> {
+        if self.cut.load(Ordering::SeqCst) {
+            return Err(unreachable());
+        }
+        Ok(reply)
+    }
+}
+
+impl RaftNetworkFactory<TypeConfig> for Yes {
+    type Network = Yes;
+    async fn new_client(&mut self, _: NodeId, _: &BasicNode) -> Yes {
+        self.clone()
+    }
+}
+
+impl RaftNetworkV2<TypeConfig> for Yes {
+    type SnapshotData = Vec<u8>;
+
+    async fn append_entries(
+        &mut self,
+        rpc: AppendRequest,
+        _: RPCOption,
+    ) -> Result<AppendResult, RpcError> {
+        self.answers(Ok(rpc.entries.last().map(|e| e.log_id).or(rpc.prev_log_id)))
+    }
+    async fn full_snapshot(
+        &mut self,
+        vote: Vote,
+        _: Snapshot,
+        _: impl Future<Output = ReplicationClosed> + Send + 'static,
+        _: RPCOption,
+    ) -> Result<SnapshotResponse, StreamingError> {
+        Ok(self.answers(SnapshotResponse::new(vote))?)
+    }
+    async fn vote(&mut self, rpc: VoteRequest, _: RPCOption) -> Result<VoteResponse, RpcError> {
+        self.answers(VoteResponse::new(rpc.vote, rpc.last_log_id, true))
+    }
+}
+
+/// openraft refuses the writes of a leader whose lease lapsed while its
+/// metrics call it the leader still. Its commands then try again at a
+/// pace until their deadline.
+#[tokio::test(start_paused = true)]
+async fn a_leader_past_its_lease_does_not_spin_on_a_command() {
+    let dir = dir("lapsed-lease");
+    let write_timeout = Duration::from_secs(2);
+    let settings = Settings {
+        id: ID,
+        epoch: 1,
+        limits: Limits::defaults(48_000),
+        block: 48,
+        write_timeout,
+        addr: "local".to_owned(),
+        peers: vec![],
+        voters: None,
+    };
+    let network = Yes::default();
+    let stamps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = stamps.clone();
+    let config = raft_config("lapsed");
+    let replica = Replica::with_store(
+        settings,
+        config,
+        open(&dir),
+        network.clone(),
+        Arc::new(Nobody),
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            0
+        }),
+    )
+    .await
+    .expect("starts");
+    replica
+        .initialize([(ID, "local".to_owned()), (1, "other".to_owned())])
+        .await
+        .expect("initializes");
+    leads(&replica, "leads with the other's vote").await;
+    replica.shared.counted.store(true, Ordering::SeqCst);
+    network.cut.store(true, Ordering::SeqCst);
+    tokio::time::sleep(2 * RaftTiming::DEFAULT.election_max).await;
+    let state = replica.raft().metrics().borrow_watched().state;
+    assert_eq!(state, ServerState::Leader, "it learned of no other");
+    stamps.store(0, Ordering::SeqCst);
+    let owner = samplez_service::Owner {
+        principal: "p".into(),
+        session: "s".into(),
+        role: samplez_service::Role::Operator,
+        connection: "c".into(),
+    };
+    let mut submit = Box::pin(replica.submit(&owner, "1", axum::body::Bytes::from("gain=1@1")));
+    // Moved by hand: a loop that never waits would stop the paused clock.
+    let deadline = Instant::now() + 2 * write_timeout;
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(result) = submit.as_mut().poll(&mut cx) {
+            assert!(
+                matches!(&result, Err(e) if e.reason == Reason::Unavailable),
+                "no quorum: {result:?}"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "answered by its deadline");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+    // A try reads the estimate twice, for the stamp and for the age of
+    // its commands, and the expiry of leases reads it every 100 ms.
+    let reads = stamps.load(Ordering::SeqCst) as u128;
+    let pause = RaftTiming::DEFAULT.heartbeat / 10;
+    let tries = write_timeout.as_millis() / pause.as_millis();
+    assert!(reads > 2, "it tried again: {reads}");
+    assert!(reads <= 3 * tries, "{reads} reads for {tries} tries");
+    drop(submit);
+    replica.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Requests as the last release on openraft 0.9 sends them, raft version
+/// 1, reach nothing: each gets 404 and the volume stays as it is. On this
+/// version's paths the same vote request is taken.
+#[tokio::test]
+async fn requests_of_raft_version_1_are_refused() {
+    let dir = dir("version-1");
+    let mut store = open(&dir);
+    store.save_vote(&Vote::new(1, 1)).await.expect("votes");
+    let replica = Arc::new(start(store).await);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("binds");
+    let addr = tcp.local_addr().expect("bound").to_string();
+    let router = peer::router(replica.clone());
+    let server = tokio::spawn(async move { axum::serve(tcp, router).await });
+    let post = async |path: &str, body: &[u8]| {
+        let mut sender = net::connect(&addr, None).await.expect("connects");
+        let request = net::request(hyper::Method::POST, "x", path, body.to_vec());
+        let (status, body) = net::send(&mut sender, request, 1 << 20)
+            .await
+            .expect("answers");
+        (status.as_u16(), body)
+    };
+    let vote =
+        br#"{"vote":{"term":9,"node":2,"committed":false},"last":{"term":8,"node":1,"index":50}}"#;
+    let append = br#"{"vote":{"term":9,"node":2,"committed":true},"prev":null,"entries":[{"log_id":{"term":0,"node":0,"index":0},"payload":{"Membership":{"log_id":null,"configs":[[1,2,7]],"nodes":{"1":"a","2":"b","7":"c"}}}}],"commit":{"term":0,"node":0,"index":0}}"#;
+    let header = br#"{"vote":{"term":9,"node":2,"committed":true},"last_log_id":{"term":8,"node":1,"index":50},"membership":{"log_id":null,"configs":[[1,2,7]],"nodes":{"1":"a","2":"b","7":"c"}},"id":"8-1-50-1","offset":0,"done":false}"#;
+    let mut snapshot = (header.len() as u32).to_be_bytes().to_vec();
+    snapshot.extend_from_slice(header);
+    snapshot.extend_from_slice(b"{}");
+    let before = std::fs::read(dir.join("log")).expect("the log");
+    for (path, body) in [
+        ("/raft/7/vote", &vote[..]),
+        ("/raft/7/append", append),
+        ("/raft/7/snapshot", &snapshot),
+        ("/peer/any", br#""Member""#),
+        ("/peer/7", br#""ReadIndex""#),
+        ("/peer/7", br#""Core""#),
+        ("/peer/7", br#"{"Join":{"id":9,"addr":"x","cluster":1}}"#),
+        ("/peer/7", br#"{"Forward":{"commands":[]}}"#),
+    ] {
+        assert_eq!(post(path, body).await.0, 404, "{path}");
+    }
+    assert_eq!(std::fs::read(dir.join("log")).expect("the log"), before);
+    assert_eq!(replica.raft().metrics().borrow_watched().current_term, 1);
+    // 404 means another version only.
+    let own = |path: &str| format!("/v{}{path}", net::RAFT_VERSION);
+    assert_eq!(
+        post(&own("/raft/8/vote"), vote).await.0,
+        421,
+        "another node"
+    );
+    assert_eq!(post(&own("/raft/7/other"), vote).await.0, 400);
+    let (status, reply) = post(&own("/raft/7/vote"), vote).await;
+    assert_eq!(status, 200);
+    assert!(
+        String::from_utf8_lossy(&reply).contains(r#""granted":true"#),
+        "{reply:?}"
+    );
+    server.abort();
+    replica.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two peers: `empty` answers that it is a member of no set, `other` does
+/// not, and counts as one of another raft version while `refuses`.
+struct OneRefuses {
+    refuses: AtomicBool,
+}
+
+impl PeerClient for OneRefuses {
+    fn call<'a>(
+        &'a self,
+        _: Option<NodeId>,
+        addr: &'a str,
+        _: PeerRequest,
+        _: Duration,
+    ) -> BoxFuture<'a, Result<PeerReply, String>> {
+        Box::pin(async move {
+            match addr {
+                "empty" => Ok(Ok(PeerResponse::Member(false))),
+                _ => Err("no answer".to_owned()),
+            }
+        })
+    }
+
+    fn refusing(&self) -> Vec<String> {
+        let refuses = self.refuses.load(Ordering::SeqCst);
+        refuses.then(|| "other".to_owned()).into_iter().collect()
+    }
+}
+
+/// An empty volume starts no new set while a peer runs another raft
+/// version, though a majority is empty too: that peer may hold the set
+/// and cannot say so. One merely down does not hold it back.
+#[tokio::test]
+async fn an_empty_volume_starts_no_set_beside_another_raft_version() {
+    let dir = dir("beside-version-1");
+    let peers = Arc::new(OneRefuses {
+        refuses: AtomicBool::new(true),
+    });
+    let settings = Settings {
+        id: ID,
+        epoch: 0,
+        limits: Limits::defaults(48_000),
+        block: 48,
+        write_timeout: Duration::from_secs(2),
+        addr: "local".to_owned(),
+        peers: ["local", "empty", "other"].map(str::to_owned).into(),
+        voters: None,
+    };
+    let replica = Replica::with_store(
+        settings,
+        raft_config("beside"),
+        open(&dir),
+        Nobody,
+        peers.clone(),
+        Arc::new(|| 0),
+    )
+    .await
+    .expect("starts");
+    assert!(!replica.shared.alone().await);
+    let status = replica.status().expect("a status");
+    assert!(
+        status.contains("another raft version runs at other"),
+        "{status}"
+    );
+    peers.refuses.store(false, Ordering::SeqCst);
+    assert!(replica.shared.alone().await);
+    assert_eq!(replica.status(), None);
+    replica.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A chunk from a leader deposed since does not displace the snapshot its
+/// successor is sending: it is answered with the newer vote.
+#[tokio::test]
+async fn a_deposed_leaders_chunk_leaves_its_successors_snapshot_alone() {
+    let dir = dir("stale-chunk");
+    let mut store = open(&dir);
+    store.save_vote(&Vote::new(3, 2)).await.expect("votes");
+    let replica = Arc::new(start(store).await);
+    // openraft publishes the vote it loaded once its core runs.
+    replica.raft().is_initialized().await.expect("runs");
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("binds");
+    let addr = tcp.local_addr().expect("bound").to_string();
+    let router = peer::router(replica.clone());
+    let server = tokio::spawn(async move { axum::serve(tcp, router).await });
+    let chunk = async |term, node, transfer, offset| {
+        let header = net::SnapshotWire {
+            vote: (&Vote::new_committed(term, node)).into(),
+            last_log_id: None,
+            membership: crate::snapshot::StoredMembershipConfig {
+                log_id: None,
+                configs: Vec::new(),
+                nodes: std::collections::BTreeMap::new(),
+            },
+            transfer,
+            offset,
+            done: false,
+        };
+        let path = format!("/v{}/raft/7/snapshot", net::RAFT_VERSION);
+        let body = net::frame(&header, b"ab");
+        let mut sender = net::connect(&addr, None).await.expect("connects");
+        let request = net::request(hyper::Method::POST, "x", &path, body);
+        let (status, reply) = net::send(&mut sender, request, 1 << 20)
+            .await
+            .expect("answers");
+        assert_eq!(status.as_u16(), 200);
+        String::from_utf8_lossy(&reply).into_owned()
+    };
+    let taken = chunk(3, 2, 1, 0).await;
+    assert!(taken.contains(r#""Ok""#), "{taken}");
+    let stale = chunk(2, 1, 2, 0).await;
+    assert!(stale.contains(r#""term":3"#), "{stale}");
+    let next = chunk(3, 2, 1, 2).await;
+    assert!(next.contains(r#""Ok""#), "displaced: {next}");
+    server.abort();
+    replica.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

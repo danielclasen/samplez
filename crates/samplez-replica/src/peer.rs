@@ -3,6 +3,7 @@
 //! replicas reach it: a forwarded command is applied under the owner it
 //! carries.
 
+use openraft::async_runtime::WatchReceiver as _;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,18 +15,18 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use futures_util::future::BoxFuture;
-use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest};
 use samplez_service::PeerTls;
 use samplez_service::server::SECRET_RELOAD_PERIOD;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 
+use crate::Replica;
 use crate::entry::{Body, Command, NodeId, Outcome};
-use crate::net::{AppendReplyWire, AppendWire, ErrorWire, VoteReplyWire, VoteWire, unframe};
+use crate::net::{AppendReplyWire, AppendWire, RAFT_VERSION, VoteReplyWire, VoteWire, unframe};
+use crate::raft_types::{AppendRequest, Snapshot, SnapshotMeta, Vote, VoteRequest};
 use crate::report::Report;
 use crate::snapshot::{StoredLogId, StoredVote};
 use crate::state_machine::Product;
-use crate::{Replica, net};
 
 /// The largest request the peer listener takes: above openraft's 3 MiB
 /// snapshot chunks and an AppendEntries of [`crate::MAX_APPEND_BYTES`]
@@ -184,7 +185,7 @@ impl LinkCounts {
     }
 }
 
-/// Sends [`PeerRequest`]s: [`net::Pool`] over the peer listener, or a test
+/// Sends [`PeerRequest`]s: [`crate::net::Pool`] over the peer listener, or a test
 /// harness in process.
 pub trait PeerClient: Send + Sync + 'static {
     /// Asks the replica at `addr`, which must be node `to` when given;
@@ -204,15 +205,25 @@ pub trait PeerClient: Send + Sync + 'static {
 
     /// Drops the counts of the peers `keep` refuses.
     fn retain_links(&self, _keep: &dyn Fn(NodeId) -> bool) {}
+
+    /// The addresses of the peers that last answered as replicas of
+    /// another [`RAFT_VERSION`]; none by default.
+    fn refusing(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
-/// The peer listener's routes: `POST /raft/<node id>/{append,vote,snapshot}`
-/// and `POST /peer/<node id or any>`. A request for another node id gets
-/// 404, which the sender takes as unreachable.
+/// The peer listener's routes, below `/v<RAFT_VERSION>`:
+/// `POST /raft/<node id>/{append,vote,snapshot}` and
+/// `POST /peer/<node id or any>`. An RPC for another node id gets 421,
+/// which the sender takes as unreachable; 404 is only ever the answer to
+/// another [`RAFT_VERSION`]'s path.
 pub fn router<P: Product>(replica: Arc<Replica<P>>) -> Router {
-    Router::new()
+    let version = Router::new()
         .route("/raft/{to}/{rpc}", post(raft::<P>))
-        .route("/peer/{to}", post(peer::<P>))
+        .route("/peer/{to}", post(peer::<P>));
+    Router::new()
+        .nest(&format!("/v{RAFT_VERSION}"), version)
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(replica)
 }
@@ -253,7 +264,7 @@ async fn raft<P: Product>(
     body: Bytes,
 ) -> Response {
     if to != replica.id() {
-        return StatusCode::NOT_FOUND.into_response();
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
     }
     let raft = replica.rpcs();
     let bad = || StatusCode::BAD_REQUEST.into_response();
@@ -261,7 +272,7 @@ async fn raft<P: Product>(
         "append" => {
             // Up to MAX_BODY of JSON: decoded off the async worker.
             let decoded = tokio::task::spawn_blocking(move || {
-                serde_json::from_slice::<AppendWire>(&body).map(AppendEntriesRequest::from)
+                serde_json::from_slice::<AppendWire>(&body).map(AppendRequest::from)
             });
             let Ok(Ok(rpc)) = decoded.await else {
                 return bad();
@@ -271,44 +282,52 @@ async fn raft<P: Product>(
                 &reply
                     .as_ref()
                     .map(AppendReplyWire::from)
-                    .map_err(ErrorWire::of),
+                    .map_err(ToString::to_string),
             )
         }
         "vote" => {
             let Ok(wire) = serde_json::from_slice::<VoteWire>(&body) else {
                 return bad();
             };
-            let rpc = openraft::raft::VoteRequest {
-                vote: wire.vote.into(),
-                last_log_id: wire.last.map(Into::into),
-            };
+            let rpc = VoteRequest::new(wire.vote.into(), wire.last.map(Into::into));
             let reply = raft.vote(rpc).await.map(|reply| VoteReplyWire {
                 vote: StoredVote::from(&reply.vote),
                 granted: reply.vote_granted,
                 last: reply.last_log_id.as_ref().map(StoredLogId::from),
             });
-            json(&reply.map_err(|e| ErrorWire::of(&e)))
+            json(&reply.map_err(|e| e.to_string()))
         }
         "snapshot" => {
             let Some((header, data)) = unframe(&body) else {
                 return bad();
             };
-            let (vote, meta, offset, done) = header.into_parts();
-            let rpc = InstallSnapshotRequest {
-                vote,
-                meta,
-                offset,
-                data: data.to_vec(),
-                done,
+            let vote = Vote::from(header.vote);
+            // A deposed leader's chunks must not displace its successor's.
+            let known = replica.raft().metrics().borrow_watched().vote;
+            if known > vote {
+                return json(&Ok::<_, String>(StoredVote::from(&known)));
+            }
+            let taken = replica.shared.incoming().take(&header, data);
+            let bytes = match taken {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return json(&Ok::<_, String>(header.vote)),
+                Err(e) => return json(&Err::<StoredVote, _>(e)),
             };
-            let reply = raft.install_snapshot(rpc).await;
+            let snapshot = Snapshot {
+                meta: SnapshotMeta {
+                    last_log_id: header.last_log_id.map(Into::into),
+                    last_membership: header.membership.stored(),
+                },
+                snapshot: bytes,
+            };
+            let reply = raft.install_snapshot(vote, snapshot).await;
             json(
                 &reply
                     .map(|reply| StoredVote::from(&reply.vote))
-                    .map_err(|e| net::snapshot_error(&e)),
+                    .map_err(|e| e.to_string()),
             )
         }
-        _ => StatusCode::NOT_FOUND.into_response(),
+        _ => bad(),
     }
 }
 

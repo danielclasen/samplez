@@ -448,11 +448,13 @@ struct Fixture {
 /// queued behind a read guard held across the wait.
 #[test]
 fn a_busy_contact_lock_does_not_block_the_metrics_watch() {
+    use openraft::WatchSender as _;
+    use openraft::type_config::TypeConfigExt as _;
     use std::sync::mpsc;
     const BOUND: Duration = Duration::from_secs(1);
     let f = fixture(&[&[1, 2, 3]]);
     let contact = Arc::new(f.contact);
-    let (tx, rx) = watch::channel(RaftMetrics::new_initial(1));
+    let (tx, rx) = crate::TypeConfig::watch_channel(RaftMetrics::new_initial(1));
     let (hold, release) = mpsc::channel::<()>();
     let (held_tx, held) = mpsc::channel::<()>();
     let holder = {
@@ -510,7 +512,7 @@ fn a_busy_contact_lock_does_not_block_the_metrics_watch() {
     std::thread::sleep(Duration::from_millis(300));
     let (read_tx, read) = mpsc::channel();
     let reader = std::thread::spawn(move || {
-        let term = rx.borrow().clone().current_term;
+        let term = rx.borrow_watched().clone().current_term;
         read_tx.send(term).unwrap();
     });
     let sent_ok = sent.recv_timeout(BOUND);

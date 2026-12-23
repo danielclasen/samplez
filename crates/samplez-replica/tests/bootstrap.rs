@@ -4,6 +4,7 @@
 
 mod harness;
 
+use openraft::async_runtime::WatchReceiver as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::IntoFuture;
 use std::io;
@@ -445,9 +446,9 @@ impl Set {
                 self.describe()
             );
             let raft = self.replica(slot).raft().clone();
-            let _ = raft.trigger().elect().await;
+            let _ = raft.trigger().elect(false).await;
             until(Duration::from_secs(5), || {
-                raft.metrics().borrow().state == ServerState::Leader
+                raft.metrics().borrow_watched().state == ServerState::Leader
             })
             .await;
         }
@@ -457,7 +458,7 @@ impl Set {
     fn describe(&self) -> String {
         let mut lines = Vec::new();
         for (slot, node) in &self.nodes {
-            let metrics = node.replica.raft().metrics().borrow().clone();
+            let metrics = node.replica.raft().metrics().borrow_watched().clone();
             lines.push(format!(
                 "{slot:?} {} {:?} leader {:?} applied {:?} commitable {} status {:?} membership {:?}",
                 node.id,
@@ -479,7 +480,7 @@ impl Set {
         let deadline = Instant::now() + within;
         while Instant::now() < deadline {
             for (&slot, node) in &self.nodes {
-                let metrics = node.replica.raft().metrics().borrow().clone();
+                let metrics = node.replica.raft().metrics().borrow_watched().clone();
                 let membership = metrics.membership_config.membership();
                 let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
                 if metrics.state == ServerState::Leader
@@ -624,13 +625,13 @@ async fn ordinal_0_rejoins_as_a_learner_after_losing_its_volume() {
     let raft = set.replica(leader).raft().clone();
     let upto = raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .map_or(0, |id| id.index);
     raft.trigger().snapshot().await.unwrap();
     while raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .snapshot
         .is_none_or(|id| id.index < upto)
     {
@@ -639,7 +640,7 @@ async fn ordinal_0_rejoins_as_a_learner_after_losing_its_volume() {
     raft.trigger().purge_log(upto).await.unwrap();
     while raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .purged
         .is_none_or(|id| id.index < upto)
     {
@@ -667,7 +668,7 @@ async fn ordinal_0_rejoins_as_a_learner_after_losing_its_volume() {
         until(Duration::from_secs(5), || rejoined
             .raft()
             .metrics()
-            .borrow()
+            .borrow_watched()
             .snapshot
             .is_some())
         .await,
@@ -873,6 +874,32 @@ async fn a_set_resumed_from_kept_volumes_recreates_its_marker() {
     assert_eq!(set.epochs(), BTreeSet::from([epoch]), "one history");
 }
 
+/// The only voter is its own quorum however long it has led: no other
+/// voter answers it, and openraft's time of the last answer stands still.
+/// Past the lease it still confirms reads, counts itself in its set and
+/// recreates a missing marker.
+#[tokio::test]
+async fn a_set_of_one_voter_keeps_its_quorum_past_the_lease() {
+    let mut set = Set::new(Voters::new(1, false).unwrap()).await;
+    set.start_all().await;
+    set.settled().await;
+    let replica = set.replica(Slot::Audio(0)).clone();
+    // Past the lease, the 2 s of these tests, and `UNCOUNTED` after it.
+    tokio::time::sleep(Duration::from_secs(2) + UNCOUNTED + PERIOD).await;
+    assert_eq!(replica.status(), None);
+    assert!(replica.quorum().await);
+    let read = replica.read_index().await;
+    assert!(
+        matches!(read, samplez_service::ReadIndex::Confirmed(_)),
+        "{read:?}"
+    );
+    set.api.delete();
+    assert!(
+        until(PERIOD * 10, || set.api.marker().is_some()).await,
+        "no marker"
+    );
+}
+
 /// A set scaled from three audio replicas to one and back, with the
 /// StatefulSet's default PVC retention (the volumes of ordinals 1 and 2
 /// kept), reconciles back to three voters. Ordinal 2 is down while the
@@ -904,7 +931,7 @@ async fn a_scale_down_and_up_with_retained_volumes_gets_its_voters_back() {
         let leads = || {
             set.nodes
                 .values()
-                .any(|n| n.replica.raft().metrics().borrow().state == ServerState::Leader)
+                .any(|n| n.replica.raft().metrics().borrow_watched().state == ServerState::Leader)
         };
         assert!(
             until(Duration::from_secs(10), leads).await,
@@ -914,7 +941,7 @@ async fn a_scale_down_and_up_with_retained_volumes_gets_its_voters_back() {
     let only_zero = BTreeSet::from([ids[&Slot::Audio(0)]]);
     let removed = until(Duration::from_secs(20), || {
         set.nodes.values().any(|n| {
-            let metrics = n.replica.raft().metrics().borrow().clone();
+            let metrics = n.replica.raft().metrics().borrow_watched().clone();
             let voters: BTreeSet<NodeId> =
                 metrics.membership_config.membership().voter_ids().collect();
             metrics.state == ServerState::Leader && voters == only_zero
@@ -936,7 +963,7 @@ async fn a_scale_down_and_up_with_retained_volumes_gets_its_voters_back() {
     let restarted = Instant::now();
     // openraft publishes the membership it loaded once its core runs.
     let named = |slot: Slot| {
-        let metrics = set.replica(slot).raft().metrics().borrow().clone();
+        let metrics = set.replica(slot).raft().metrics().borrow_watched().clone();
         metrics
             .membership_config
             .membership()

@@ -5,6 +5,8 @@
 //! Every request names the node id it is meant for, and a replica answers
 //! only those meant for itself: after a volume loss a new node id answers
 //! at the old one's address, and must not vote or append as the old one.
+//! Every path carries [`RAFT_VERSION`], so replicas of two raft versions
+//! exchange nothing: no vote, no log entry, no join and no report.
 //! openraft's types carry serde only with its `serde` feature, which the
 //! pinned default feature set leaves out, so they travel as the mirrors
 //! the volume stores.
@@ -22,16 +24,10 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper::{Method, Request, StatusCode, header};
 use hyper_util::rt::TokioIo;
-use openraft::error::{
-    InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, SnapshotMismatch,
-    Unreachable,
-};
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
-use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
-};
-use openraft::{BasicNode, SnapshotMeta, SnapshotSegmentId, Vote};
+use openraft::BasicNode;
+use openraft::error::{NetworkError, ReplicationClosed, Unreachable};
+use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
+use openraft::raft::ConflictHint;
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use samplez_service::PeerTls;
@@ -45,7 +41,24 @@ use tokio_rustls::TlsConnector;
 use crate::TypeConfig;
 use crate::entry::NodeId;
 use crate::peer::{LinkCounts, PeerClient, PeerReply, PeerRequest};
+use crate::raft_types::{
+    AppendError, AppendRequest, AppendResult, RpcError, Snapshot, SnapshotResponse, StreamingError,
+    Vote, VoteRequest, VoteResponse,
+};
 use crate::snapshot::{StoredEntry, StoredLogId, StoredMembershipConfig, StoredVote};
+
+/// The version of what replicas exchange, raised by a change that a
+/// replica of the previous one must not take part in: openraft's RPCs, or
+/// what it does on them. It leads every path of the peer listener, which
+/// answers 404 to any other, as binaries before it had a version do:
+/// they count as 1. A set changes it only by a full stop, unlike
+/// [`crate::entry::PROTOCOL`], which a rolling update may raise.
+pub const RAFT_VERSION: u32 = 2;
+
+/// How long a peer that answered 404 counts as one of another
+/// [`RAFT_VERSION`], unless it answers something else before: longer than
+/// anything a replica asks its peers periodically.
+const REFUSING_FOR: Duration = Duration::from_secs(10);
 
 type Sender = SendRequest<Full<Bytes>>;
 
@@ -248,6 +261,8 @@ pub struct Pool {
     conns: Arc<Conns>,
     counts: Mutex<BTreeMap<NodeId, LinkCounts>>,
     max_response: usize,
+    /// When each address last answered 404 ([`RAFT_VERSION`]).
+    refusing: Mutex<BTreeMap<String, Instant>>,
 }
 
 impl Pool {
@@ -260,6 +275,7 @@ impl Pool {
             conns: Arc::default(),
             counts: Mutex::default(),
             max_response,
+            refusing: Mutex::default(),
         })
     }
 
@@ -271,8 +287,28 @@ impl Pool {
         }));
     }
 
-    /// POSTs `body` to `path` on `addr`, node `to` when given, within
-    /// `within`; a status other than 200 is an error.
+    /// Notes whether `addr` answered as a replica of another
+    /// [`RAFT_VERSION`], and logs when it starts to.
+    fn heard_version(&self, addr: &str, other: bool) {
+        let mut refusing = self.refusing.lock().expect("refusing lock poisoned");
+        if !other {
+            refusing.remove(addr);
+            return;
+        }
+        let now = Instant::now();
+        let before = refusing.insert(addr.to_owned(), now);
+        if before.is_none_or(|at| now - at >= REFUSING_FOR) {
+            tracing::error!(
+                peer = addr,
+                raft_version = RAFT_VERSION,
+                "the peer runs another raft version: neither takes part in the other's set; \
+                 stop every replica, then start all of them on one version"
+            );
+        }
+    }
+
+    /// POSTs `body` to `path` below [`RAFT_VERSION`] on `addr`, node `to`
+    /// when given, within `within`; a status other than 200 is an error.
     async fn post(
         &self,
         to: Option<NodeId>,
@@ -285,7 +321,8 @@ impl Pool {
         let mut sender = tokio::time::timeout_at(deadline, self.ready(to, addr))
             .await
             .map_err(|_| timed_out())??;
-        let request = request(Method::POST, host(addr), path, body);
+        let path = format!("/v{RAFT_VERSION}{path}");
+        let request = request(Method::POST, host(addr), &path, body);
         let state = Arc::new(AtomicU8::new(RUNNING));
         let exchange = tokio::spawn({
             let mut ended = Ended {
@@ -319,6 +356,7 @@ impl Pool {
             .await
             .map_err(|_| timed_out())?
             .map_err(io::Error::other)??;
+        self.heard_version(addr, status == StatusCode::NOT_FOUND);
         if status != StatusCode::OK {
             return Err(io::Error::other(format!("{addr}{path}: {status}")));
         }
@@ -459,6 +497,16 @@ impl PeerClient for Pool {
         let mut counts = self.counts.lock().expect("counts lock poisoned");
         counts.retain(|&node, _| keep(node));
     }
+
+    fn refusing(&self) -> Vec<String> {
+        let refusing = self.refusing.lock().expect("refusing lock poisoned");
+        let now = Instant::now();
+        refusing
+            .iter()
+            .filter(|(_, at)| now - **at < REFUSING_FOR)
+            .map(|(addr, _)| addr.clone())
+            .collect()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -469,8 +517,8 @@ pub(crate) struct AppendWire {
     pub commit: Option<StoredLogId>,
 }
 
-impl From<&AppendEntriesRequest<TypeConfig>> for AppendWire {
-    fn from(rpc: &AppendEntriesRequest<TypeConfig>) -> AppendWire {
+impl From<&AppendRequest> for AppendWire {
+    fn from(rpc: &AppendRequest) -> AppendWire {
         AppendWire {
             vote: StoredVote::from(&rpc.vote),
             prev: rpc.prev_log_id.as_ref().map(StoredLogId::from),
@@ -480,9 +528,9 @@ impl From<&AppendEntriesRequest<TypeConfig>> for AppendWire {
     }
 }
 
-impl From<AppendWire> for AppendEntriesRequest<TypeConfig> {
-    fn from(wire: AppendWire) -> AppendEntriesRequest<TypeConfig> {
-        AppendEntriesRequest {
+impl From<AppendWire> for AppendRequest {
+    fn from(wire: AppendWire) -> AppendRequest {
+        AppendRequest {
             vote: wire.vote.into(),
             prev_log_id: wire.prev.map(Into::into),
             entries: wire.entries.iter().map(Into::into).collect(),
@@ -493,36 +541,41 @@ impl From<AppendWire> for AppendEntriesRequest<TypeConfig> {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum AppendReplyWire {
-    Success,
-    PartialSuccess(Option<StoredLogId>),
-    Conflict,
+    /// The log matches the leader's up to this id.
+    Matched(Option<StoredLogId>),
+    Conflict {
+        at: StoredLogId,
+        hint: Option<Vec<StoredLogId>>,
+    },
     HigherVote(StoredVote),
 }
 
-impl From<&AppendEntriesResponse<NodeId>> for AppendReplyWire {
-    fn from(reply: &AppendEntriesResponse<NodeId>) -> AppendReplyWire {
+impl From<&AppendResult> for AppendReplyWire {
+    fn from(reply: &AppendResult) -> AppendReplyWire {
         match reply {
-            AppendEntriesResponse::Success => AppendReplyWire::Success,
-            AppendEntriesResponse::PartialSuccess(id) => {
-                AppendReplyWire::PartialSuccess(id.as_ref().map(StoredLogId::from))
-            }
-            AppendEntriesResponse::Conflict => AppendReplyWire::Conflict,
-            AppendEntriesResponse::HigherVote(vote) => {
+            Ok(id) => AppendReplyWire::Matched(id.as_ref().map(StoredLogId::from)),
+            Err(AppendError::Conflict { log_id, hint }) => AppendReplyWire::Conflict {
+                at: StoredLogId::from(log_id),
+                hint: hint
+                    .as_ref()
+                    .map(|h| h.log_ids.iter().map(StoredLogId::from).collect()),
+            },
+            Err(AppendError::HigherVote(vote)) => {
                 AppendReplyWire::HigherVote(StoredVote::from(vote))
             }
         }
     }
 }
 
-impl From<AppendReplyWire> for AppendEntriesResponse<NodeId> {
-    fn from(wire: AppendReplyWire) -> AppendEntriesResponse<NodeId> {
+impl From<AppendReplyWire> for AppendResult {
+    fn from(wire: AppendReplyWire) -> AppendResult {
         match wire {
-            AppendReplyWire::Success => AppendEntriesResponse::Success,
-            AppendReplyWire::PartialSuccess(id) => {
-                AppendEntriesResponse::PartialSuccess(id.map(Into::into))
-            }
-            AppendReplyWire::Conflict => AppendEntriesResponse::Conflict,
-            AppendReplyWire::HigherVote(vote) => AppendEntriesResponse::HigherVote(vote.into()),
+            AppendReplyWire::Matched(id) => Ok(id.map(Into::into)),
+            AppendReplyWire::Conflict { at, hint } => Err(AppendError::Conflict {
+                log_id: at.into(),
+                hint: hint.map(|ids| ConflictHint::new(ids.into_iter().map(Into::into).collect())),
+            }),
+            AppendReplyWire::HigherVote(vote) => Err(AppendError::HigherVote(vote.into())),
         }
     }
 }
@@ -540,44 +593,17 @@ pub(crate) struct VoteReplyWire {
     pub last: Option<StoredLogId>,
 }
 
-/// One snapshot chunk without its data, which follows it raw in the body.
+/// One chunk of an encoded snapshot without its data, which follows it raw
+/// in the body.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SnapshotWire {
     pub vote: StoredVote,
     pub last_log_id: Option<StoredLogId>,
     pub membership: StoredMembershipConfig,
-    pub id: String,
+    /// Names the transfer: a chunk continues only the one it is of.
+    pub transfer: u64,
     pub offset: u64,
     pub done: bool,
-}
-
-/// A refusal from openraft on the other side.
-#[derive(Serialize, Deserialize)]
-pub(crate) enum ErrorWire {
-    /// The chunk does not continue the snapshot being received; the
-    /// sender starts over.
-    Mismatch {
-        expect: (String, u64),
-        got: (String, u64),
-    },
-    Other(String),
-}
-
-impl ErrorWire {
-    pub(crate) fn of<E: std::error::Error>(e: &RaftError<NodeId, E>) -> ErrorWire {
-        ErrorWire::Other(e.to_string())
-    }
-}
-
-/// The snapshot RPC's error, the mismatch kept.
-pub(crate) fn snapshot_error(e: &RaftError<NodeId, InstallSnapshotError>) -> ErrorWire {
-    match e {
-        RaftError::APIError(InstallSnapshotError::SnapshotMismatch(m)) => ErrorWire::Mismatch {
-            expect: (m.expect.id.clone(), m.expect.offset),
-            got: (m.got.id.clone(), m.got.offset),
-        },
-        e => ErrorWire::of(e),
-    }
 }
 
 /// `u32` length of the header, the header, then the chunk's data.
@@ -594,6 +620,17 @@ pub(crate) fn unframe(body: &[u8]) -> Option<(SnapshotWire, &[u8])> {
     let (len, rest) = body.split_first_chunk::<4>()?;
     let (header, data) = rest.split_at_checked(u32::from_be_bytes(*len) as usize)?;
     Some((serde_json::from_slice(header).ok()?, data))
+}
+
+/// Why an RPC got no answer. openraft sends the next one at once after a
+/// `Network` error, so one slow answer does not pause a follower's log,
+/// and waits its backoff after `Unreachable`, or after several others in
+/// a row.
+fn unanswered(e: io::Error) -> RpcError {
+    match e.kind() {
+        io::ErrorKind::TimedOut => RpcError::Network(NetworkError::new(&e)),
+        _ => RpcError::Unreachable(Unreachable::new(&e)),
+    }
 }
 
 /// openraft's network over [`Pool`].
@@ -620,126 +657,182 @@ impl RaftNetworkFactory<TypeConfig> for Network {
 }
 
 impl Link {
-    /// One RPC: unreachable when it got no answer, else openraft's answer
-    /// or refusal on the other side.
-    #[allow(
-        clippy::result_large_err,
-        reason = "the error is the one openraft's network trait takes"
-    )]
-    async fn call<T: for<'de> Deserialize<'de>, E: std::error::Error>(
+    /// One RPC: unreachable when it got no answer, else openraft's answer,
+    /// or its refusal on the other side, which openraft retries like a
+    /// lost answer.
+    async fn call<T: for<'de> Deserialize<'de>>(
         &self,
         rpc: &str,
         body: Vec<u8>,
         option: &RPCOption,
-    ) -> Result<Result<T, ErrorWire>, RPCError<NodeId, BasicNode, E>> {
+    ) -> Result<T, RpcError> {
         let path = format!("/raft/{}/{rpc}", self.to);
         let reply = self
             .pool
             .post(Some(self.to), &self.addr, &path, body, option.hard_ttl())
             .await
-            .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
-        serde_json::from_slice(&reply).map_err(|e| RPCError::Network(NetworkError::new(&e)))
+            .map_err(unanswered)?;
+        serde_json::from_slice::<Result<T, String>>(&reply)
+            .map_err(|e| RpcError::Network(NetworkError::new(&e)))?
+            .map_err(|e| RpcError::Network(NetworkError::new(&io::Error::other(e))))
+    }
+
+    /// Sends `snapshot` chunk by chunk; ends early on a chunk answered
+    /// with a higher vote.
+    async fn send_snapshot(
+        &self,
+        vote: Vote,
+        snapshot: Snapshot,
+        option: &RPCOption,
+    ) -> Result<SnapshotResponse, RpcError> {
+        let transfer =
+            crate::bootstrap::random_id().map_err(|e| RpcError::Network(NetworkError::new(&e)))?;
+        let size = option.snapshot_chunk_size().unwrap_or(1 << 20).max(1);
+        let mut chunks = snapshot.snapshot.chunks(size).peekable();
+        let mut offset = 0;
+        while let Some(data) = chunks.next() {
+            let done = chunks.peek().is_none();
+            let header = SnapshotWire {
+                vote: StoredVote::from(&vote),
+                last_log_id: snapshot.meta.last_log_id.as_ref().map(StoredLogId::from),
+                membership: StoredMembershipConfig::of(&snapshot.meta.last_membership),
+                transfer,
+                offset,
+                done,
+            };
+            let reply: StoredVote = self.call("snapshot", frame(&header, data), option).await?;
+            let reply = Vote::from(reply);
+            if done || reply != vote {
+                return Ok(SnapshotResponse::new(reply));
+            }
+            offset += data.len() as u64;
+        }
+        Err(RpcError::Network(NetworkError::new(&io::Error::other(
+            "an empty snapshot",
+        ))))
     }
 }
 
-/// A refusal openraft retries like a lost answer.
-fn refused<E: std::error::Error>(e: ErrorWire) -> RPCError<NodeId, BasicNode, E> {
-    let detail = match e {
-        ErrorWire::Other(detail) => detail,
-        ErrorWire::Mismatch { .. } => "snapshot mismatch".into(),
-    };
-    RPCError::Network(NetworkError::new(&io::Error::other(detail)))
-}
+impl RaftNetworkV2<TypeConfig> for Link {
+    type SnapshotData = Vec<u8>;
 
-impl RaftNetwork<TypeConfig> for Link {
     async fn append_entries(
         &mut self,
-        rpc: AppendEntriesRequest<TypeConfig>,
+        rpc: AppendRequest,
         option: RPCOption,
-    ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
+    ) -> Result<AppendResult, RpcError> {
         // Up to MAX_APPEND_BYTES of commands: encoded off the async worker.
         let encoded =
             tokio::task::spawn_blocking(move || serde_json::to_vec(&AppendWire::from(&rpc)));
         let body = encoded
             .await
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))?
+            .map_err(|e| RpcError::Network(NetworkError::new(&e)))?
             .expect("encodes");
-        let reply: AppendReplyWire = self.call("append", body, &option).await?.map_err(refused)?;
+        let reply: AppendReplyWire = self.call("append", body, &option).await?;
         Ok(reply.into())
     }
 
-    async fn install_snapshot(
+    async fn full_snapshot(
         &mut self,
-        rpc: InstallSnapshotRequest<TypeConfig>,
+        vote: Vote,
+        snapshot: Snapshot,
+        cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
         option: RPCOption,
-    ) -> Result<
-        InstallSnapshotResponse<NodeId>,
-        RPCError<NodeId, BasicNode, RaftError<NodeId, InstallSnapshotError>>,
-    > {
-        let header = SnapshotWire {
-            vote: StoredVote::from(&rpc.vote),
-            last_log_id: rpc.meta.last_log_id.as_ref().map(StoredLogId::from),
-            membership: StoredMembershipConfig::of(&rpc.meta.last_membership),
-            id: rpc.meta.snapshot_id.clone(),
-            offset: rpc.offset,
-            done: rpc.done,
-        };
-        let reply = self
-            .call("snapshot", frame(&header, &rpc.data), &option)
-            .await?;
-        match reply {
-            Ok(vote) => Ok(InstallSnapshotResponse {
-                vote: StoredVote::into(vote),
-            }),
-            // The sender starts the snapshot over.
-            Err(ErrorWire::Mismatch { expect, got }) => {
-                let segment = |(id, offset)| SnapshotSegmentId { id, offset };
-                let mismatch = SnapshotMismatch {
-                    expect: segment(expect),
-                    got: segment(got),
-                };
-                Err(RPCError::RemoteError(RemoteError::new(
-                    self.to,
-                    RaftError::APIError(InstallSnapshotError::SnapshotMismatch(mismatch)),
-                )))
-            }
-            Err(e) => Err(refused(e)),
+    ) -> Result<SnapshotResponse, StreamingError> {
+        tokio::select! {
+            closed = cancel => Err(closed.into()),
+            sent = self.send_snapshot(vote, snapshot, &option) => Ok(sent?),
         }
     }
 
     async fn vote(
         &mut self,
-        rpc: VoteRequest<NodeId>,
+        rpc: VoteRequest,
         option: RPCOption,
-    ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
+    ) -> Result<VoteResponse, RpcError> {
         let wire = VoteWire {
             vote: StoredVote::from(&rpc.vote),
             last: rpc.last_log_id.as_ref().map(StoredLogId::from),
         };
         let body = serde_json::to_vec(&wire).expect("encodes");
-        let reply: VoteReplyWire = self.call("vote", body, &option).await?.map_err(refused)?;
-        Ok(VoteResponse {
-            vote: reply.vote.into(),
-            vote_granted: reply.granted,
-            last_log_id: reply.last.map(Into::into),
-        })
+        let reply: VoteReplyWire = self.call("vote", body, &option).await?;
+        Ok(VoteResponse::new(
+            Vote::from(reply.vote),
+            reply.last.map(Into::into),
+            reply.granted,
+        ))
     }
 }
 
-impl SnapshotWire {
-    pub(crate) fn into_parts(self) -> (Vote<NodeId>, SnapshotMeta<NodeId, BasicNode>, u64, bool) {
-        let meta = SnapshotMeta {
-            last_log_id: self.last_log_id.map(Into::into),
-            last_membership: self.membership.stored(),
-            snapshot_id: self.id,
-        };
-        (self.vote.into(), meta, self.offset, self.done)
+/// The snapshot a replica is being sent.
+#[derive(Default)]
+pub(crate) struct Incoming {
+    transfer: u64,
+    data: Vec<u8>,
+}
+
+impl Incoming {
+    /// Takes a chunk: the whole snapshot with its last one. A first chunk
+    /// starts anew; `Err` for one that does not continue what was taken,
+    /// after which the sender starts over.
+    pub(crate) fn take(
+        &mut self,
+        header: &SnapshotWire,
+        data: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        if header.offset == 0 {
+            self.transfer = header.transfer;
+            self.data.clear();
+        } else if (self.transfer, self.data.len() as u64) != (header.transfer, header.offset) {
+            return Err("the chunk does not continue the snapshot being received".to_owned());
+        }
+        self.data.extend_from_slice(data);
+        Ok(header.done.then(|| std::mem::take(&mut self.data)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a peer that cannot be reached puts its replication on hold.
+    #[test]
+    fn a_late_answer_is_no_unreachable_peer() {
+        assert!(matches!(unanswered(timed_out()), RpcError::Network(_)));
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        assert!(matches!(unanswered(refused), RpcError::Unreachable(_)));
+    }
+
+    /// A chunk continues only the transfer it belongs to, at the length
+    /// taken so far; a first chunk starts over.
+    #[test]
+    fn a_chunk_of_another_snapshot_is_refused() {
+        let chunk = |transfer, offset, done| SnapshotWire {
+            vote: StoredVote::from(&Vote::new(1, 1)),
+            last_log_id: None,
+            membership: crate::snapshot::StoredMembershipConfig {
+                log_id: None,
+                configs: Vec::new(),
+                nodes: BTreeMap::new(),
+            },
+            transfer,
+            offset,
+            done,
+        };
+        let mut incoming = Incoming::default();
+        assert_eq!(incoming.take(&chunk(1, 0, false), b"ab"), Ok(None));
+        assert!(incoming.take(&chunk(2, 2, true), b"xy").is_err());
+        assert!(incoming.take(&chunk(1, 1, true), b"xy").is_err());
+        assert_eq!(
+            incoming.take(&chunk(1, 2, true), b"cd"),
+            Ok(Some(b"abcd".to_vec()))
+        );
+        assert_eq!(incoming.take(&chunk(1, 0, false), b"ab"), Ok(None));
+        assert_eq!(
+            incoming.take(&chunk(2, 0, true), b"x"),
+            Ok(Some(b"x".to_vec()))
+        );
+    }
 
     /// An answer one byte beyond the cap is refused, read up to it only;
     /// one at the cap is taken.

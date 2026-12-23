@@ -2,6 +2,7 @@
 //! a set wants, a new volume joining as a learner, and the leader
 //! reconciling the voters with the wanted ones.
 
+use openraft::async_runtime::WatchReceiver as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -10,12 +11,13 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use openraft::error::{ClientWriteError, RaftError};
-use openraft::{BasicNode, ChangeMembers, RaftMetrics, ServerState};
+use openraft::{BasicNode, ChangeMembers, ServerState};
 
 use crate::Shared;
 use crate::bootstrap::{self, Bootstrap, Marker, Markers, Step, Volume};
 use crate::entry::NodeId;
 use crate::peer::{PeerReply, PeerRequest, PeerResponse, Refused};
+use crate::raft_types::{self, RaftMetrics};
 
 /// How often the leader compares the voters with the wanted ones, beside
 /// each accepted join; and how often a replica checks that a leader
@@ -189,7 +191,12 @@ impl Shared {
         let Some(_proposing) = self.propose() else {
             return Err(self.refusal());
         };
-        let membership = self.raft.metrics().borrow().membership_config.clone();
+        let membership = self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
         if membership.membership().get_node(&id).is_some() {
             return Ok(PeerResponse::Joined);
         }
@@ -232,7 +239,7 @@ impl Shared {
     /// Whether this replica may start a new set: no other wanted voter
     /// answers as a member of one, and a majority of the wanted voters,
     /// this one included, answered that it is not.
-    async fn alone(&self) -> bool {
+    pub(crate) async fn alone(&self) -> bool {
         let others: Vec<&String> = self
             .settings
             .peers
@@ -250,6 +257,10 @@ impl Shared {
                 Ok(Ok(PeerResponse::Member(false))) => answered += 1,
                 _ => {}
             }
+        }
+        // One of another raft version may be a member and cannot say so.
+        if !self.peers.refusing().is_empty() {
+            return false;
         }
         answered * 2 > others.len() + 1
     }
@@ -273,7 +284,7 @@ impl Shared {
     /// vote is adopted from a peer's refusal, neither of which proves a
     /// leader alive.
     async fn counted_now(&self) -> bool {
-        let metrics = self.raft.metrics().borrow().clone();
+        let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.state == ServerState::Leader {
             return self.quorum().await;
         }
@@ -321,12 +332,7 @@ impl Counting {
 
     /// Takes one tick's check: `found` what [`Shared::counted_now`] found,
     /// `metrics` replica `id`'s own. Returns whether it is counted.
-    pub(crate) fn check(
-        &mut self,
-        found: bool,
-        metrics: &RaftMetrics<NodeId, BasicNode>,
-        id: NodeId,
-    ) -> bool {
+    pub(crate) fn check(&mut self, found: bool, metrics: &RaftMetrics, id: NodeId) -> bool {
         let voter = metrics.state == ServerState::Leader
             || metrics
                 .membership_config
@@ -371,7 +377,7 @@ pub(crate) async fn watch(shared: Arc<Shared>, bootstrap: Bootstrap) {
     loop {
         let initialized = match shared.raft.is_initialized().await {
             Ok(initialized) => initialized,
-            Err(openraft::error::Fatal::Stopped) => return,
+            Err(raft_types::Fatal::Stopped) => return,
             Err(e) => {
                 tracing::warn!(error = %e, "raft stopped: no longer keeping the replica in its set");
                 shared.counted.store(false, Ordering::SeqCst);
@@ -379,7 +385,7 @@ pub(crate) async fn watch(shared: Arc<Shared>, bootstrap: Bootstrap) {
             }
         };
         if initialized {
-            let metrics = shared.raft.metrics().borrow().clone();
+            let metrics = shared.raft.metrics().borrow_watched().clone();
             let found = shared.counted_now().await;
             let counted = counting.check(found, &metrics, shared.settings.id);
             shared.counted.store(counted, Ordering::SeqCst);
@@ -389,7 +395,7 @@ pub(crate) async fn watch(shared: Arc<Shared>, bootstrap: Bootstrap) {
                 let learner = metrics
                     .membership_config
                     .membership()
-                    .learner_ids()
+                    .non_write_voter_ids()
                     .any(|id| id == shared.settings.id);
                 let status = if learner {
                     "a learner, catching up before a leader makes it a voter"
@@ -428,7 +434,7 @@ async fn keep_marker(shared: Arc<Shared>, markers: Arc<dyn Markers>) {
             Ok(false) => continue,
             Err(_) => return,
         }
-        let metrics = shared.raft.metrics().borrow().clone();
+        let metrics = shared.raft.metrics().borrow_watched().clone();
         let cluster = shared.epoch();
         if metrics.state != ServerState::Leader || cluster == 0 || !shared.quorum().await {
             continue;
@@ -557,7 +563,7 @@ pub(crate) async fn reconcile(shared: Arc<Shared>, want: Voters) {
             () = shared.reconcile.notified() => {}
             () = tokio::time::sleep(PERIOD) => {}
         }
-        let metrics = shared.raft.metrics().borrow().clone();
+        let metrics = shared.raft.metrics().borrow_watched().clone();
         let membership = metrics.membership_config.membership();
         let Some(_proposing) = shared.propose() else {
             continue;
@@ -574,7 +580,7 @@ pub(crate) async fn reconcile(shared: Arc<Shared>, want: Voters) {
             continue;
         }
         let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
-        let learners: BTreeSet<NodeId> = membership.learner_ids().collect();
+        let learners: BTreeSet<NodeId> = membership.non_write_voter_ids().collect();
         let applied = metrics.last_applied.map_or(0, |id| id.index);
         let matched = metrics.replication.unwrap_or_default();
         let caught_up = promotable(&learners, applied, |id| {
@@ -632,7 +638,7 @@ mod tests {
 
     /// Replica [`ME`]'s metrics: a follower, a voter or a learner, that
     /// applied up to `applied`.
-    fn metrics(voter: bool, applied: u64) -> RaftMetrics<NodeId, BasicNode> {
+    fn metrics(voter: bool, applied: u64) -> RaftMetrics {
         let (voters, learners) = if voter {
             (BTreeSet::from([ME, 8, 9]), BTreeSet::new())
         } else {
@@ -647,10 +653,13 @@ mod tests {
         metrics.state = ServerState::Follower;
         metrics.membership_config = Arc::new(openraft::StoredMembership::new(
             None,
-            openraft::Membership::new(vec![voters], nodes),
+            raft_types::Membership::new(vec![voters], nodes).expect("every voter has a node"),
         ));
-        metrics.last_applied = Some(openraft::LogId::new(
-            openraft::CommittedLeaderId::new(1, 8),
+        metrics.last_applied = Some(raft_types::LogId::new(
+            raft_types::CommittedLeaderId {
+                term: 1,
+                node_id: 8,
+            },
             applied,
         ));
         metrics

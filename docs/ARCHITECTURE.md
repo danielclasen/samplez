@@ -600,6 +600,11 @@ A replica's compatibility key (`rollout::key`) is a hash of three versions
 - `Product::DERIVATION_VERSION`: when the same log would apply to another
   state, derive other entries or save another state.
 
+`samplez_replica::net::RAFT_VERSION` (2) is no part of the key: replicas
+of two raft versions exchange nothing at all, so a release that raises it
+takes a full stop of the set
+([Changing the raft version](REPLICAS.md#changing-the-raft-version)).
+
 Each replica reports its versions beside its key, and a `Baseline`
 carries the named replica's. A `Baseline` named before its replica
 reported a key carries none; the leader and every replica then take those

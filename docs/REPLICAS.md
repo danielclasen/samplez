@@ -160,6 +160,71 @@ why the hand-over passes over a replica of another key: `revision`,
 `withheld`. Every audio replica logs each `Baseline` it applies, with the
 key it takes for it and its own, and each change of its state.
 
+## Changing the raft version
+
+`net::RAFT_VERSION` numbers what replicas exchange: openraft's RPCs, the
+joins, forwarded commands and reports beside them. Releases before it
+existed, those on openraft 0.9, count as 1. Replicas of two raft versions
+exchange nothing: every path of the peer listener carries the number and
+any other gets 404, so none votes, appends, joins or reports across it.
+A release that raises it cannot roll into a running set. Stop the whole
+set for it, and for its rollback:
+
+1. Scale the audio StatefulSet and the witness to 0 and wait until every
+   pod is gone. The outputs stop here.
+2. Change the version of both.
+3. Scale both back. The set elects a leader from its volumes and plays
+   on; keep the volumes and the marker ConfigMap. With contact running a
+   replica reads ready only once a majority runs, hence
+   `podManagementPolicy: Parallel`
+   ([Starting a replica](#starting-a-replica)). Without contact it reads
+   ready once it applied what its volume holds as committed, alone too.
+
+The volumes need no change either way: raft version 2 reads and writes
+the files of version 1, so state, membership and vote stay.
+
+A replica that a rolling update starts among peers of another raft
+version takes no part in their set. With contact running it never reads
+ready while they hold the majority; without, a kept volume reads ready
+all the same. It logs
+`the peer runs another raft version` at ERROR once per peer,
+`Replica::status` says so, and
+`samplez_replica_raft_version_refused` counts those peers. An empty
+volume starts no set of its own meanwhile. What the rest does depends on
+which version holds a majority of the voters:
+
+- Three audio replicas: the update stops at its first pod, and the two
+  old ones play on without a spare.
+- Two audio replicas and the witness: the same while only one of the
+  three changed. An update that changes an audio replica and the witness
+  leaves the old replica without a majority: its outputs stop, the two
+  new ones elect a leader and play, and the update goes on.
+- One voter: an update of it is a full stop by itself. A learner beside
+  it on the other version stays out until it has the same one.
+
+While a majority moves over, the two sides never write at once: a
+replica commits a block only when a majority echoed a report it sent
+within `contactWindowMs` before the block's end, so the old one stops
+that long after the last report of the voter it lost, and the new ones
+start only once that voter's new process answers. This takes one process
+per replica: do not force-delete a pod whose node may still run it.
+
+To recover while the old version has the majority, set the old version
+again and delete the pod that does not read ready; its volume rejoins.
+Or go on with the full stop above. Do not delete volumes or the marker
+ConfigMap.
+
+A release on raft version 1 started into a set on a later one takes no
+part in it either and never reads ready, but its status does not name the
+cause; the ERROR line and the metric are on the set's own replicas. On a
+kept volume its status says `no leader counted this replica as a voter
+for 3 s; asking to join as a learner`, and its role may read `leader`, as
+it last was, though it orders nothing. On an empty volume it says `no
+replica answered as a member of the set` and advises to delete the marker
+ConfigMap: do not. The set exists and the old release cannot see it, and
+with the marker gone a majority of such replicas on empty volumes starts
+a second, empty set. Give the replica the set's version instead.
+
 ## Ops endpoints
 
 The ops listener serves `/healthz`, `/readyz` and `/metrics`,
@@ -200,6 +265,10 @@ carry these as `silent_transitions` and `silent_gap_max`, and
 `last_report_age`, the time since its last report received directly;
 relayed copies and regaining contact leave that unchanged.
 
+Every replica's: `samplez_replica_raft_version_refused`, the peers that
+answered as replicas of another raft version within the last 10 s
+([Changing the raft version](#changing-the-raft-version)).
+
 Every audio replica's start: `samplez_replica_start_held{reason}`
 ([Readiness](#readiness)), and `samplez_replica_clock_verified`, whether
 its clock is verified.
@@ -236,13 +305,19 @@ election_min < election_max`.
 | `election_max` | 600 ms | the most of it, and the leader lease that precedes it |
 | `heartbeat` | 100 ms | how often a leader heartbeats, and how long one AppendEntries may take |
 
-openraft 0.9.26 gives every AppendEntries the heartbeat interval to
-complete and has no other timeout for it. A follower campaigns after
-`election_max` plus a draw from `election_min` to `election_max` of
-silence from its leader: 900 to 1200 ms at the defaults. A real loss of
-the leader leaves the set without one for that silence plus a vote round;
-entries stamped in that gap miss their apply deadline and their blocks
-are withheld.
+openraft gives every AppendEntries the heartbeat interval to complete and
+has no other timeout for it. A follower campaigns after `election_max`
+plus a draw from `election_min` to `election_max` of silence from its
+leader: 900 to 1200 ms at the defaults. A real loss of the leader leaves
+the set without one for that silence plus a vote round; entries stamped
+in that gap miss their apply deadline and their blocks are withheld. A
+follower that restarts refuses every candidate for `election_max` from
+its start, since it may have acknowledged the leader just before. A
+restart longer than that before the first campaign costs nothing. One
+just before it can have two tries refused, each a further draw from
+`election_min` to `election_max`: where the candidate needs that
+follower's vote the set is up to twice `election_max`, 1200 ms at the
+defaults, plus two vote rounds later in electing its leader.
 
 `samplez_replica::contact::Timing` sets contact's timers;
 `Timing::defaults` gives:

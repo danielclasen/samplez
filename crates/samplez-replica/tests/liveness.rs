@@ -6,6 +6,7 @@
 
 mod harness;
 
+use openraft::async_runtime::WatchReceiver as _;
 use std::time::Duration;
 
 use harness::{BLOCK, FOR_GOOD, Options, Set};
@@ -165,9 +166,10 @@ async fn a_restarted_leader_reading_nothing_silences_no_input() {
     let deadline = Instant::now() + Duration::from_mins(1);
     while set.leader().await != rolled {
         assert!(Instant::now() < deadline, "the restarted replica never led");
-        let _ = raft.trigger().elect().await;
+        let _ = raft.trigger().elect(false).await;
         let tried = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < tried && raft.metrics().borrow().state != ServerState::Leader {
+        while Instant::now() < tried && raft.metrics().borrow_watched().state != ServerState::Leader
+        {
             sleep(Duration::from_millis(10)).await;
         }
     }

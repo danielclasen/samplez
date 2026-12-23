@@ -3,6 +3,7 @@
 
 mod harness;
 
+use openraft::async_runtime::WatchReceiver as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -165,6 +166,142 @@ async fn quorum_loss_refuses_writes_and_serves_stale_reads_until_it_returns() {
         );
         assert!(replica.revision() >= after.revision, "replica {id}");
     }
+}
+
+/// Cuts the leader off, has `then` act on it, waits for another leader
+/// and heals the links: the old and the new leader.
+async fn depose(set_: &Set, then: impl AsyncFnOnce(u64)) -> (u64, u64) {
+    let old = set_.leader().await;
+    set_.net.isolate(old, set_.ids());
+    then(old).await;
+    let new = loop {
+        let leads = |&id: &u64| {
+            set_.replica(id).raft().metrics().borrow_watched().state
+                == openraft::ServerState::Leader
+        };
+        if let Some(new) = others(set_, old).into_iter().find(leads) {
+            break new;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    set_.net.heal();
+    (old, new)
+}
+
+/// A command whose entry the next leader truncates from the log of the
+/// one it deposed is routed to the next leader within its deadline, and
+/// applied once.
+#[tokio::test(start_paused = true)]
+async fn a_command_truncated_with_a_deposed_leader_is_applied_once() {
+    let set_ = Set::start(Options {
+        write_timeout: Duration::from_secs(10),
+        ..Options::default()
+    })
+    .await;
+    let mut written = None;
+    let (old, new) = depose(&set_, async |old| {
+        let replica = set_.replica(old).clone();
+        let before = replica.raft().metrics().borrow_watched().last_log_index;
+        written = Some(tokio::spawn({
+            let replica = replica.clone();
+            async move {
+                replica
+                    .submit(&owner("s"), "1", Bytes::from("gain=1@1"))
+                    .await
+            }
+        }));
+        while replica.raft().metrics().borrow_watched().last_log_index == before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert_ne!(old, new);
+    let ack = written
+        .expect("submitted")
+        .await
+        .expect("joins")
+        .expect("applied by the next leader");
+    set_.applied(ack.revision).await;
+    for id in set_.ids() {
+        let applied = set_.replica(id).store().with_state(|sm| sm.product.applied);
+        assert_eq!(applied, 1, "replica {id}");
+    }
+}
+
+/// An entry of the set's own given to a leader past its lease, which
+/// openraft refuses without appending it, is ordered once a leader takes
+/// it, not dropped.
+#[tokio::test(start_paused = true)]
+async fn an_entry_refused_past_the_lease_is_ordered_by_the_next_leader() {
+    let set_ = Set::start(Options {
+        write_timeout: Duration::from_secs(10),
+        ..Options::default()
+    })
+    .await;
+    let session = SessionKey::from_parts("anonymous", "s");
+    depose(&set_, async |old| {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let replica = set_.replica(old);
+        let state = replica.raft().metrics().borrow_watched().state;
+        assert_eq!(
+            state,
+            openraft::ServerState::Leader,
+            "it learned of no other"
+        );
+        replica
+            .append(Body::LeaseRenew(vec![session.clone()]))
+            .expect("taken");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    })
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let held = |id| {
+        set_.replica(id)
+            .store()
+            .with_state(|sm| sm.leases.contains_key(&session))
+    };
+    while !set_.ids().all(held) {
+        assert!(Instant::now() < deadline, "the renewal was dropped");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A decision a leader past its lease could not order is given up once it
+/// is deposed, as the next leader decides for itself: the command queued
+/// behind it goes to that leader at once, not after the write timeout.
+#[tokio::test(start_paused = true)]
+async fn a_deposed_leaders_decision_holds_up_no_command() {
+    let set_ = Set::start(Options {
+        write_timeout: Duration::from_secs(10),
+        ..Options::default()
+    })
+    .await;
+    let mut written = None;
+    depose(&set_, async |old| {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let replica = set_.replica(old).clone();
+        replica
+            .append(Body::InputDown {
+                slot: 0,
+                at_index: 0,
+            })
+            .expect("taken");
+        written = Some(tokio::spawn(async move {
+            replica
+                .submit(&owner("s"), "1", Bytes::from("gain=1@1"))
+                .await
+        }));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    })
+    .await;
+    let healed = Instant::now();
+    written
+        .expect("submitted")
+        .await
+        .expect("joins")
+        .expect("applied by the next leader");
+    let took = healed.elapsed();
+    assert!(took < Duration::from_secs(2), "answered after {took:?}");
 }
 
 /// A forward whose answer is lost after the leader ordered it is sent
@@ -539,7 +676,7 @@ async fn quiesce_waits_for_a_proposal_that_raced_its_flag() {
         committed_at <= quiesced_at,
         "quiesce returned before the entry committed"
     );
-    let metrics = replica.raft().metrics().borrow().clone();
+    let metrics = replica.raft().metrics().borrow_watched().clone();
     for id in others(&set_, leader) {
         let matched = metrics.replication.as_ref().unwrap()[&id];
         assert!(matched.is_some_and(|m| m.index >= ack.revision), "{id}");
@@ -583,7 +720,7 @@ async fn quiesce_waits_for_a_proposal_whose_writer_was_not_running() {
         "quiesce returned {:?} before the entry committed",
         committed_at - quiesced_at
     );
-    let metrics = replica.raft().metrics().borrow().clone();
+    let metrics = replica.raft().metrics().borrow_watched().clone();
     let last = metrics.last_log_index.unwrap_or(0);
     assert!(ack.revision > 0);
     for id in others(&set_, leader) {

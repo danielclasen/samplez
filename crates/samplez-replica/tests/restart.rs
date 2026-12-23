@@ -4,6 +4,7 @@
 
 mod harness;
 
+use openraft::async_runtime::WatchReceiver as _;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -44,9 +45,13 @@ fn committing(set: &Set, id: NodeId) -> bool {
 }
 
 fn agreed_leader(set: &Set) -> Option<NodeId> {
-    let mut leaders = set
-        .running()
-        .map(|id| set.replica(id).raft().metrics().borrow().current_leader);
+    let mut leaders = set.running().map(|id| {
+        set.replica(id)
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .current_leader
+    });
     let first = leaders.next()??;
     leaders.all(|l| l == Some(first)).then_some(first)
 }
@@ -158,7 +163,7 @@ async fn a_replica_rejoining_on_an_empty_volume_is_promoted_while_contact_runs()
     set.restart(new).await;
     let voters = |set: &Set| -> BTreeSet<NodeId> {
         let leader = set.replica(leader);
-        let metrics = leader.raft().metrics().borrow().clone();
+        let metrics = leader.raft().metrics().borrow_watched().clone();
         metrics.membership_config.membership().voter_ids().collect()
     };
     until("the new node promoted", Duration::from_secs(30), || {

@@ -361,6 +361,8 @@ async fn a_leader_change_does_not_leave_the_lead_at_its_cap() {
     set.crash(first).await;
     let second = set.leader().await;
     assert_ne!(second, first);
+    // Contact takes the term from the metrics on its next tick.
+    sleep(timing.report_period * 2).await;
     let m = set.replica(second).contact_metrics().unwrap();
     assert!(!m.apply_lead_capped, "the new term voids the cap flag");
     assert_eq!(m.lead, cap, "the lead itself is kept");
