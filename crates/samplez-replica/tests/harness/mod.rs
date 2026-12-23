@@ -495,6 +495,11 @@ pub struct Fake {
     pub replays: bool,
     /// Entries the core holds unresolved: a rebuilt core holds none.
     pub core_unresolved: BTreeSet<u64>,
+    /// How many it holds at most, as a real one does; none for any
+    /// number.
+    pub unresolved_cap: Option<usize>,
+    /// The most it held at once.
+    pub unresolved_most: usize,
     /// Blocks computed while the core holds an entry unresolved carry a
     /// digest of them, as the engine's do; off, they are healthy.
     pub digest_unresolved: bool,
@@ -1068,8 +1073,12 @@ impl Audio for FakeAudio {
     }
     fn unresolved(&self, index: u64, at_index: u64) -> bool {
         let mut st = self.lock();
+        if (st.unresolved_cap).is_some_and(|cap| st.core_unresolved.len() >= cap) {
+            return false;
+        }
         st.unresolved.push((index, at_index));
         st.core_unresolved.insert(index);
+        st.unresolved_most = st.unresolved_most.max(st.core_unresolved.len());
         true
     }
     fn resolved(&self, index: u64) {

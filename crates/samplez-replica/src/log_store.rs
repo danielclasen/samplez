@@ -131,8 +131,9 @@ pub struct Store<P> {
     /// ([`Store::on_config_mismatch`]).
     on_mismatch: Arc<dyn Fn(u64, u64) + Send + Sync>,
     snapshots: Arc<tokio::sync::Mutex<()>>,
-    /// Added to every fsynced write, for tests of a slow volume.
-    sync_delay: std::time::Duration,
+    /// Nanoseconds added to every fsynced write, for tests of a slow
+    /// volume.
+    sync_delay: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl<P> Clone for Store<P> {
@@ -145,7 +146,7 @@ impl<P> Clone for Store<P> {
             config: self.config,
             on_mismatch: self.on_mismatch.clone(),
             snapshots: self.snapshots.clone(),
-            sync_delay: self.sync_delay,
+            sync_delay: self.sync_delay.clone(),
         }
     }
 }
@@ -401,22 +402,31 @@ impl<P: Product> Store<P> {
             config,
             on_mismatch: Arc::new(exit_on_mismatch),
             snapshots: Arc::default(),
-            sync_delay: std::time::Duration::ZERO,
+            sync_delay: Arc::default(),
         })
     }
 
     /// This store with every fsynced write taking `delay` longer: a slow
     /// disk, for tests.
     #[must_use]
-    pub fn with_sync_delay(mut self, delay: std::time::Duration) -> Store<P> {
-        self.sync_delay = delay;
+    pub fn with_sync_delay(self, delay: std::time::Duration) -> Store<P> {
+        self.set_sync_delay(delay);
         self
+    }
+
+    /// As [`Store::with_sync_delay`], from the next write on, for every
+    /// clone of this store.
+    #[doc(hidden)]
+    pub fn set_sync_delay(&self, delay: std::time::Duration) {
+        let ns = delay.as_nanos() as u64;
+        (self.sync_delay).store(ns, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Appends `records` to `log` as one frame, fsynced with `sync`.
     async fn write(&self, records: &[Record], sync: bool) -> io::Result<()> {
-        if sync && !self.sync_delay.is_zero() {
-            tokio::time::sleep(self.sync_delay).await;
+        let delay = self.sync_delay.load(std::sync::atomic::Ordering::Relaxed);
+        if sync && delay != 0 {
+            tokio::time::sleep(std::time::Duration::from_nanos(delay)).await;
         }
         let mut out = Vec::new();
         encode(records, &mut out);

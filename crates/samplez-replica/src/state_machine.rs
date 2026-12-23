@@ -245,9 +245,10 @@ pub struct Change {
 
 /// How far below the highest stamping index applied an engine entry's
 /// `at_index` lies before [`StateMachine::prune`] keeps only the latest per
-/// target: past the longest a restamp can lie behind (three restamps of
-/// at most a second each, the decision path's bound) at 48 kHz, and past
-/// the retention a resent copy can still be stamped in.
+/// target, and forgets what a product entry derived: past the retention a
+/// resent copy can still be stamped in. A decision on an entry forgotten
+/// derives nothing, so the leader restamps a late one before it orders an
+/// entry stamped this far past it ([`crate::contact::Contact::overdue`]).
 pub const PASSED: u64 = 10 * 48_000;
 
 /// What an engine entry sets: one input slot's state, its route, or the
@@ -295,7 +296,9 @@ pub struct StateMachine<P> {
     /// that index names an entry this log does not hold.
     pub terms: BTreeMap<u64, (u64, u64)>,
     /// The restamps behind a restamped entry, by the log index it is
-    /// known under now, with its `at_index`: a fourth is never appended.
+    /// known under now, with its `at_index`: at most
+    /// [`crate::decide::RESTAMPS_MAX`] for an engine body, any number for
+    /// a product entry.
     pub restamps: BTreeMap<u64, (u32, u64)>,
     /// The first decision applied on each (log index, term), by its own
     /// log index, with the `at_index` it is kept until: a later decision on
@@ -1070,7 +1073,8 @@ impl<P: Product> StateMachine<P> {
 
     /// Bounds [`StateMachine::pending`] and [`StateMachine::restamps`]:
     /// an entry whose index lies more than [`PASSED`] below the highest
-    /// stamping index applied took effect on every engine or was decided,
+    /// stamping index applied took effect on every engine or was decided
+    /// (the leader sees to it before it orders the entry that raises it),
     /// so of those only the latest per target stays, which a rebuilt
     /// engine starts from. Log entries carry absolute targets, so an
     /// older one on the same target adds nothing. A restamp count goes

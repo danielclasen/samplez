@@ -31,6 +31,7 @@ use samplez::{
 use crate::contact::{Audio, Sample, Timing};
 use crate::report::{ClockFlags, Own, Page, Unwritten, page_digest, runs};
 use crate::resync::{CoreReply, Failed, Resynced, Source};
+use crate::state_machine::AHEAD_MAX;
 
 /// How long a rebuild waits for the RT thread to take the core, past the
 /// floor's lead over the engine ([`EngineAudio::rebuild_engine`]).
@@ -122,8 +123,6 @@ pub struct EngineAudio {
     refused: AtomicU64,
     /// Derived entries replaced or left out before the engine saw them.
     filtered: AtomicU64,
-    /// `maxApplyLeadMs`.
-    max_apply_lead: Duration,
     /// A failed rebuild was logged; cleared by one that succeeds.
     rebuild_failed: AtomicBool,
 }
@@ -155,7 +154,6 @@ impl EngineAudio {
             window: samples.div_ceil(timing.block) + 1,
             refused: AtomicU64::new(0),
             filtered: AtomicU64::new(0),
-            max_apply_lead: timing.max_apply_lead,
             rebuild_failed: AtomicBool::new(false),
             unwritten: Mutex::new(Unwrittens {
                 changes,
@@ -825,13 +823,13 @@ impl Audio for EngineAudio {
     }
 
     /// Waits for the floor, which lies up to the lead and a generation's
-    /// build ahead of the engine under continuous writes, the lead at the
-    /// cap up to [`crate::schedule::EXTRA_LEAD`] past it, and the RT
-    /// thread's take; a failure is logged once until one succeeds.
+    /// build ahead of the engine under continuous writes, the lead up to
+    /// [`AHEAD_MAX`] where commits are slow, and the RT thread's take; a
+    /// failure is logged once until one succeeds.
     fn rebuild_engine(&self, state: &ProductState, at_least: u64) -> bool {
         let build_lead = self.engine.progress().map_or(0, |p| p.build_lead);
-        let ahead = Duration::from_nanos(crate::contact::time_of(build_lead));
-        let timeout = REBUILD_WAIT + self.max_apply_lead + crate::schedule::EXTRA_LEAD + ahead;
+        let ahead = Duration::from_nanos(crate::contact::time_of(AHEAD_MAX + build_lead));
+        let timeout = REBUILD_WAIT + ahead;
         let state = self.sanitised(state);
         match self.engine.install_product(&state, at_least, timeout) {
             Ok(_) => {

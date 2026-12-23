@@ -319,15 +319,45 @@ just before it can have two tries refused, each a further draw from
 follower's vote the set is up to twice `election_max`, 1200 ms at the
 defaults, plus two vote rounds later in electing its leader.
 
-An entry commits after two log syncs, the leader's and a follower's. A
-decision on a late entry is stamped at most 114 ms ahead
-(`max_apply_lead` and 64 ms more). Where syncs take about 60 ms or
-longer it is late in turn, and while the baseline names a replica that
-does not lead, each late command draws up to three restamps and a void,
-ordered before the commands behind it. Measured with syncs of 60 ms and
-a pause of 100 ms between commands, commands then waited longer and
-longer, up to the write timeout, and some failed. A set that forms on
-such a disk can start in that state.
+An entry commits after two log syncs, the leader's and a follower's. The
+leader stamps entries as far ahead as they took lately on itself and on
+the baseline, past `max_apply_lead` and up to one second, so a command
+takes effect in time at the price of that latency. A slow sync raises the
+lead for ten seconds at most. The first command on a disk that turned slow
+is late and restamped. A slower third replica does not raise the lead past
+114 ms: it applies entries late, withholds its blocks and resyncs.
+
+Commands sent one after another on the leader, 100 ms apart, ten per case,
+in a simulated set of three; the longest answer after the first two, in ms:
+
+| Log sync | Baseline | v0.31.0, setting a gain | v0.31.0, setting nothing new | Now, either |
+| --- | --- | --- | --- | --- |
+| 0 | leader or follower | 0 | 0 | 0 |
+| 30 ms | leader or follower | 60 | 60 | 60 |
+| 60 ms | leader | 620 | 262 | 120 |
+| 60 ms | follower | 1100 | 1100 | 120 |
+| 90 ms | leader | one timed out | 260 | 180 |
+| 90 ms | follower | one timed out | not measured | 180 |
+
+In v0.31.0 the gains set with syncs of 60 and 90 ms were answered as
+applied and reached no engine. Now such an entry is restamped until it is
+in time on the leader and the baseline, however long the stall lasted.
+Another replica that missed it can hold it unresolved, withholding its
+output, until it rebuilds.
+
+Commits that take close to a second or longer keep a set from working.
+Commands queue behind each other and most time out after the write
+timeout, 2 s by default, though one may still apply. Where a command was
+late a fourth time, more than a second after it was first ordered, or more
+often, the leader refuses further ones as unavailable, until 3 s after the
+baseline applied the late one. A single sync of up to 2 s refuses none.
+What the answered ones set reaches the engines once the disk is faster.
+
+A replica of v0.31.0 or older gives up a rebuild for an entry stamped more
+than about 214 ms and its build lead ahead, and tries again. In a set
+whose leader is newer and whose syncs take about 100 ms or longer, such a
+replica can stay without audio until commands pause. Updated replicas wait
+up to a second and the build lead.
 
 `samplez_replica::contact::Timing` sets contact's timers;
 `Timing::defaults` gives:
@@ -339,7 +369,7 @@ such a disk can start in that state.
 | `hold` | 10 ms | D, `holdMs` |
 | `margin` | 576 samples | `readerMarginSamples` |
 | `clock_guard` | 288 samples | how far a replica's clock may be from the set's majority |
-| `max_apply_lead` | 50 ms | the cap on the stamping lead |
+| `max_apply_lead` | 50 ms | the cap on the stamping lead, passed only as slow commits need |
 | `resync_budget` | 50 ms | a resync handing over later than this from asking for the core warns |
 | `lead_minute` | 60 s | the minute of slack the apply lead falls on |
 | `prune_after_blocks` | 50 | the engine's `pruneAfterBlocks` |

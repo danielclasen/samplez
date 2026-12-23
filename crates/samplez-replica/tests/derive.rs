@@ -1406,6 +1406,25 @@ async fn disabled_through_a_leader_restart(all_apart: bool) {
         n += 1;
         move_fader(&set, n).await;
     }
+    // A decision on a move each replica took in time contradicts them all.
+    let leads = set.leader().await;
+    let mut taken = None;
+    (set.replica(leads).store()).entries_after(0, |id, r: &Request| {
+        if matches!(r.body, Body::Commands(_)) {
+            taken = Some(id);
+        }
+    });
+    let taken = taken.expect("a move");
+    sleep(Duration::from_millis(100)).await;
+    set.replica(leads)
+        .append(Body::Restamp {
+            revision: taken.index,
+            term: taken.term,
+            at_index: 0,
+            paths: Vec::new(),
+            generation: None,
+        })
+        .expect("taken");
     let state = |set: &Set<Desk>, id: NodeId| {
         let m = set.replica(id).contact_metrics();
         m.and_then(|m| m.replica).and_then(|r| r.state)
@@ -1455,6 +1474,18 @@ async fn disabled_through_a_leader_restart(all_apart: bool) {
         "no replica contradicted and rebuilt: {:?}",
         shown(&set)
     );
+    // With nobody committing, the leader names the first replica as an
+    // output is enabled. Were another the baseline, it could start to
+    // commit in the same moment, and a page be committed by both.
+    let leads = set.replica(set.leader().await).clone();
+    let named = || leads.store().with_state(|sm| sm.baseline.clone()).unwrap();
+    let mut first = named();
+    first.replica = ids[0];
+    first.order = Vec::new();
+    first.at_index = 0;
+    leads.append(Body::Baseline(first)).expect("taken");
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(named().replica, ids[0]);
     // The kinds of page the replicas compute: the factor each one's pages
     // are apart by from now on.
     let kinds: BTreeSet<u32> = (ids.iter())
@@ -1518,4 +1549,556 @@ async fn disabled_through_a_leader_restart(all_apart: bool) {
     if all_apart {
         assert_eq!(kinds.len(), ids.len(), "every replica apart");
     }
+}
+
+/// What commands submitted one after the other on a slow disk met.
+#[derive(Debug, Default)]
+struct SlowSyncs {
+    /// How long each command took to be answered, in ms; none for one
+    /// refused.
+    took: Vec<Option<u128>>,
+    restamps: usize,
+    voids: usize,
+    /// Decisions on an entry the log had decided already.
+    repeated: usize,
+    /// `Diverged` verdicts.
+    diverged: usize,
+    /// The gain of input 0 per replica: the last its engine was handed.
+    gains: Vec<Option<f32>>,
+}
+
+/// A set on a fast disk, every replica committing, whose baseline is the
+/// leader or, with `follower`, another; with the leader.
+async fn named_set(follower: bool) -> (Set<Desk>, NodeId) {
+    // The leader stays while syncs are slow.
+    named_set_electing(follower, 2000).await
+}
+
+/// [`named_set`] whose replicas elect another leader after `election` ms
+/// without one, or up to half as long again.
+async fn named_set_electing(follower: bool, election: u64) -> (Set<Desk>, NodeId) {
+    let mut options = Options {
+        contact: Some(Timing::defaults(BLOCK)),
+        outputs: 1,
+        ..Options::default()
+    };
+    options.raft.election_timeout_min = election;
+    options.raft.election_timeout_max = election * 3 / 2;
+    let set = Set::start_with(options, Arc::new(|_| Desk::new())).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !set.ids().all(|id| committing(&set, id)) {
+        assert!(Instant::now() < deadline, "every replica committing");
+        sleep(Duration::from_millis(10)).await;
+    }
+    let leader = set.leader().await;
+    let store = set.replica(leader).store();
+    let to = set.ids().find(|&id| (id != leader) == follower).unwrap();
+    let mut baseline = store.with_state(|sm| sm.baseline.clone()).expect("named");
+    baseline.replica = to;
+    baseline.at_index = 0;
+    set.replica(leader)
+        .append(Body::Baseline(baseline))
+        .expect("taken");
+    sleep(Duration::from_millis(200)).await;
+    let named = store.with_state(|sm| sm.baseline.as_ref().map(|b| b.replica));
+    assert_eq!(named, Some(to));
+    (set, leader)
+}
+
+/// Every replica's syncs take `sync` from now on.
+fn slow(set: &Set<Desk>, sync: Duration) {
+    for id in set.ids() {
+        set.replica(id).store().set_sync_delay(sync);
+    }
+}
+
+/// `fader 0 <gain>` on `id`: how many ms it took, none when refused.
+async fn fade(set: &Set<Desk>, id: NodeId, n: u32, gain: f32) -> Option<u128> {
+    let at = Instant::now();
+    let command = Bytes::from(format!("fader 0 {gain}"));
+    let answer = (set.replica(id))
+        .submit(&owner("s"), &n.to_string(), command)
+        .await;
+    answer.is_ok().then(|| at.elapsed().as_millis())
+}
+
+/// The last gain of input 0 each engine was handed.
+fn gains(set: &Set<Desk>) -> Vec<Option<f32>> {
+    let last = |id| {
+        let fake = set.audio(id).lock();
+        let entries = fake.appended.iter().flat_map(|(_, _, entries)| entries);
+        entries.rev().find_map(|e| match e {
+            samplez::Entry::Gain { input: 0, gain, .. } => Some(*gain),
+            _ => None,
+        })
+    };
+    set.ids().map(last).collect()
+}
+
+/// As [`named_set`]; then every sync takes `sync`, and `n` commands
+/// follow one another 100 ms apart on the leader, each changing a gain or,
+/// with `idle`, all but the first changing no target.
+async fn slow_syncs(sync: Duration, follower: bool, idle: bool, n: u32) -> SlowSyncs {
+    let (set, leader) = named_set(follower).await;
+    let store = set.replica(leader).store();
+    slow(&set, sync);
+    let first = store.applied_index();
+    let mut out = SlowSyncs::default();
+    for i in 0..n {
+        let gain = if idle { 0.1 } else { 0.1 + i as f32 / 100.0 };
+        out.took.push(fade(&set, leader, i, gain).await);
+        sleep(Duration::from_millis(100)).await;
+    }
+    // What is still undecided is by then.
+    sleep(Duration::from_secs(1)).await;
+    let mut decided = BTreeSet::new();
+    store.entries_after(first, |_, r: &Request| {
+        match r.body {
+            Body::Restamp { .. } => out.restamps += 1,
+            Body::Void { .. } => out.voids += 1,
+            Body::Diverged { .. } => out.diverged += 1,
+            _ => {}
+        }
+        if let Some(of) = r.body.decides() {
+            out.repeated += usize::from(!decided.insert(of));
+        }
+    });
+    out.gains = gains(&set);
+    let handed = |id| set.audio(id).lock().appended.clone();
+    for id in set.ids() {
+        assert_eq!(handed(id), handed(leader), "{id} against {leader}");
+    }
+    out
+}
+
+/// A commit takes the leader's sync and a follower's, 120 ms here, more
+/// than the lead a decision is stamped with at most. While the baseline
+/// names a follower, commands do not queue behind the decisions on the
+/// ones before them: each is answered within three commits.
+#[tokio::test(start_paused = true)]
+async fn commands_on_a_slow_disk_do_not_wait_behind_late_decisions() {
+    let sync = Duration::from_millis(60);
+    let out = slow_syncs(sync, true, true, 8).await;
+    let within = 3 * 2 * sync.as_millis();
+    assert!(
+        out.took.iter().all(|t| t.is_some_and(|t| t <= within)),
+        "a command answered later than {within} ms: {out:?}"
+    );
+}
+
+/// On the same disk a gain change answered as applied reaches every
+/// engine, at the same index, whichever replica the baseline names. The
+/// first is late before the lead is known; no other is.
+#[tokio::test(start_paused = true)]
+async fn a_gain_change_on_a_slow_disk_reaches_every_engine() {
+    for follower in [false, true] {
+        let out = slow_syncs(Duration::from_millis(60), follower, false, 4).await;
+        assert!(out.took.iter().all(Option::is_some), "{out:?}");
+        assert_eq!(out.gains, [Some(0.13); 3], "{out:?}");
+        assert!(out.restamps <= 2 && out.voids == 0, "{out:?}");
+        assert_eq!((out.repeated, out.diverged), (0, 0), "{out:?}");
+    }
+}
+
+/// One sync of 150 ms: the lead covers it, and is back at its cap ten
+/// seconds later. The commands meanwhile, faster than the entries ahead
+/// of the engines leave room for, are all answered.
+#[tokio::test(start_paused = true)]
+async fn one_slow_sync_does_not_hold_the_lead_up() {
+    let (set, leader) = named_set(true).await;
+    let lead = || {
+        let m = set.replica(leader).contact_metrics().unwrap();
+        m.decision_lead
+    };
+    slow(&set, Duration::from_millis(150));
+    fade(&set, leader, 0, 0.5).await.expect("answered");
+    slow(&set, Duration::ZERO);
+    assert!(lead() > index_at(300_000_000), "{}", lead());
+    for n in 1..=200 {
+        let took = fade(&set, leader, n, n as f32 / 1000.0).await;
+        assert!(took.is_some(), "command {n} refused");
+        sleep(Duration::from_millis(3)).await;
+    }
+    sleep(Duration::from_secs(10)).await;
+    // What any replica needed holds it up to 64 ms past the cap, as long
+    // as the minute it is kept in lasts.
+    assert!(lead() <= index_at(114_000_000), "{}", lead());
+    assert_eq!(gains(&set), [Some(0.2); 3]);
+}
+
+/// What a slow baseline cost, on a set whose leader and third replica are
+/// fast.
+#[derive(Debug)]
+struct Hiccup {
+    /// The commands refused, by number.
+    refused: Vec<u32>,
+    restamps: usize,
+    /// The most unresolved entries an engine held at once.
+    unresolved: usize,
+    withdrawn: u64,
+    gains: Vec<Option<f32>>,
+}
+
+/// Syncs of the baseline, a follower, take `sync` as a gain is set, and
+/// from then on, or only that one with `once`; `n` more commands follow,
+/// one every `gap`.
+async fn hiccup(sync: Duration, once: bool, n: u32, gap: Duration) -> Hiccup {
+    let (set, leader) = named_set(true).await;
+    let store = set.replica(leader).store();
+    let first = store.applied_index();
+    let named = store.with_state(|sm| sm.baseline.as_ref().map(|b| b.replica));
+    let baseline = set.replica(named.unwrap()).store();
+    baseline.set_sync_delay(sync);
+    for id in set.ids() {
+        set.audio(id).lock().unresolved_cap = Some(64);
+    }
+    let mut sent = Vec::new();
+    for k in 0..=n {
+        let r = set.replica(leader).clone();
+        sent.push(tokio::spawn(async move {
+            let command = Bytes::from(format!("fader 0 {}", 0.1 + k as f32 / 100.0));
+            r.submit(&owner("s"), &k.to_string(), command).await
+        }));
+        if k == 0 && once {
+            // The sync under way keeps its length.
+            sleep(Duration::from_millis(20)).await;
+            baseline.set_sync_delay(Duration::ZERO);
+        }
+        sleep(gap).await;
+    }
+    let mut refused = Vec::new();
+    for (k, s) in (0..).zip(sent) {
+        if s.await.unwrap().is_err() {
+            refused.push(k);
+        }
+    }
+    baseline.set_sync_delay(Duration::ZERO);
+    sleep(Duration::from_secs(3)).await;
+    let mut restamps = 0;
+    store.entries_after(first, |_, r: &Request| {
+        restamps += usize::from(matches!(r.body, Body::Restamp { .. }));
+    });
+    let fakes = || set.ids().map(|id| set.audio(id).lock());
+    Hiccup {
+        refused,
+        restamps,
+        unresolved: fakes().map(|f| f.unresolved_most).max().unwrap(),
+        withdrawn: fakes().map(|f| f.overwhelmed).sum(),
+        gains: gains(&set),
+    }
+}
+
+/// One slow sync of the baseline while the others go on committing: an
+/// entry late there is restamped once the baseline applied it, not as
+/// fast as the others commit. No command is refused, and no engine is
+/// asked to hold more unresolved entries than it can.
+#[tokio::test(start_paused = true)]
+async fn one_slow_sync_of_the_baseline_refuses_no_command() {
+    for ms in [60, 90, 120, 400, 2000] {
+        let out = hiccup(
+            Duration::from_millis(ms),
+            true,
+            50,
+            Duration::from_millis(100),
+        )
+        .await;
+        println!("{ms} ms: {out:?}");
+        assert!(out.refused.is_empty(), "{ms} ms: {out:?}");
+        assert_eq!(out.gains, [Some(0.6); 3], "{ms} ms: {out:?}");
+        assert!(
+            out.restamps <= 8 && out.unresolved < 48 && out.withdrawn == 0,
+            "{ms} ms: {out:?}"
+        );
+    }
+}
+
+/// A gain late on a baseline whose sync lasts 2 s, waiting to be
+/// restamped as the leader is cut off, is restamped by the next one.
+#[tokio::test(start_paused = true)]
+async fn a_gain_waiting_for_the_baseline_outlives_its_leader() {
+    let (set, leader) = named_set(true).await;
+    let store = set.replica(leader).store();
+    let named = store.with_state(|sm| sm.baseline.as_ref().map(|b| b.replica));
+    let baseline = set.replica(named.unwrap()).store();
+    baseline.set_sync_delay(Duration::from_secs(2));
+    let first = store.applied_index();
+    fade(&set, leader, 0, 0.5).await.expect("answered");
+    sleep(Duration::from_millis(100)).await;
+    baseline.set_sync_delay(Duration::ZERO);
+    store.entries_after(first, |_, r: &Request| {
+        assert!(!matches!(r.body, Body::Restamp { .. }), "it waits");
+    });
+    set.net.isolate(leader, set.ids());
+    sleep(Duration::from_secs(10)).await;
+    set.net.heal();
+    sleep(Duration::from_secs(3)).await;
+    assert_ne!(set.leader().await, leader);
+    for id in set.ids() {
+        let fake = set.audio(id).lock();
+        let rebuilt = fake.rebuilt_with.last().map_or(0, |r| r.0) > 0;
+        drop(fake);
+        let gain = gains(&set)[set.ids().position(|i| i == id).unwrap()];
+        assert!(gain == Some(0.5) || rebuilt, "{id}: {gain:?}");
+    }
+}
+
+/// A baseline the leader hears through the third replica alone sends it no
+/// slack: a gain late there is restamped once that baseline applied it.
+#[tokio::test(start_paused = true)]
+async fn a_gain_late_on_a_baseline_heard_through_another_is_restamped_at_once() {
+    let (set, leader) = named_set(true).await;
+    let store = set.replica(leader).store();
+    let named = || store.with_state(|sm| sm.baseline.as_ref().map(|b| b.replica));
+    let base = named().unwrap();
+    set.net.cut_peer(base, leader);
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(named(), Some(base));
+    let baseline = set.replica(base).store();
+    baseline.set_sync_delay(Duration::from_millis(90));
+    fade(&set, leader, 0, 0.5).await.expect("answered");
+    sleep(Duration::from_millis(20)).await;
+    baseline.set_sync_delay(Duration::ZERO);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(gains(&set), [Some(0.5); 3]);
+}
+
+/// While one sync of the baseline hangs far longer than any lead covers,
+/// commands are refused from the first refusal until it ends, and taken
+/// again after.
+#[tokio::test(start_paused = true)]
+async fn a_hung_sync_of_the_baseline_refuses_commands_until_it_ends() {
+    let (set, leader) = named_set(true).await;
+    let named = (set.replica(leader).store())
+        .with_state(|sm| sm.baseline.as_ref().map(|b| b.replica))
+        .unwrap();
+    let baseline = set.replica(named).store();
+    let start = Instant::now();
+    baseline.set_sync_delay(Duration::from_secs(25));
+    fade(&set, leader, 0, 0.1).await.expect("answered");
+    sleep(Duration::from_millis(20)).await;
+    baseline.set_sync_delay(Duration::ZERO);
+    let mut answers = Vec::new();
+    for n in 1.. {
+        sleep(Duration::from_millis(500)).await;
+        if start.elapsed() > Duration::from_secs(24) {
+            break;
+        }
+        let taken = fade(&set, leader, n, 0.1 + n as f32 / 1000.0).await;
+        answers.push(taken.is_some());
+    }
+    let refused = answers.iter().position(|taken| !taken).expect("refused");
+    assert!(!answers[refused..].contains(&true), "{answers:?}");
+    sleep(Duration::from_secs(8)).await;
+    fade(&set, leader, 1000, 0.9).await.expect("taken again");
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(gains(&set), [Some(0.9); 3]);
+}
+
+/// Commits longer than the furthest an entry is stamped ahead leave every
+/// gain late. Once that shows, commands are refused rather than answered
+/// as applied; once the disk is fast again the last gain answered reaches
+/// every engine, and commands are taken again.
+#[tokio::test(start_paused = true)]
+async fn commits_past_every_lead_refuse_commands_and_lose_no_gain() {
+    let (set, leader) = named_set(false).await;
+    slow(&set, Duration::from_millis(495));
+    let mut last = 0.0;
+    let mut answers = Vec::new();
+    for n in 1.. {
+        assert!(n < 30, "no command refused: {answers:?}");
+        let gain = n as f32 / 100.0;
+        let command = Bytes::from(format!("fader 0 {gain}"));
+        let answer = (set.replica(leader))
+            .submit(&owner("s"), &n.to_string(), command)
+            .await;
+        match answer {
+            Ok(_) => {
+                last = gain;
+                answers.push(format!("{n}: ok"));
+            }
+            Err(e) if format!("{e:?}").contains("commits outlast") => break,
+            // Timed out in the queue: it may apply all the same.
+            Err(e) => answers.push(format!("{n}: {e:?}")),
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    slow(&set, Duration::ZERO);
+    sleep(Duration::from_secs(5)).await;
+    let state = (set.replica(leader).store()).with_state(|sm| sm.product.gains[0]);
+    assert!(last > 0.0 && last <= state, "{last}, {state}");
+    assert_eq!(gains(&set), [Some(state); 3]);
+    fade(&set, leader, 1000, 0.9).await.expect("taken again");
+}
+
+/// Decisions the leader's log holds after `first` on an entry one before
+/// them decided already.
+fn repeated(set: &Set<Desk>, leader: NodeId, first: u64) -> usize {
+    let (mut decided, mut again) = (BTreeSet::new(), 0);
+    (set.replica(leader).store()).entries_after(first, |_, r: &Request| {
+        if let Some(of) = r.body.decides() {
+            again += usize::from(!decided.insert(of));
+        }
+    });
+    again
+}
+
+/// A gain answered as applied whose restamp then waits in a stall
+/// reaches every engine once the disk is fast, though the entries
+/// ordered meanwhile are stamped far enough past it for the state to
+/// forget it.
+#[tokio::test(start_paused = true)]
+async fn an_answered_gain_outlives_a_stall() {
+    let (sync, stall) = (4, 9);
+    for follower in [false, true] {
+        let (set, leader) = named_set(follower).await;
+        let first = set.replica(leader).store().applied_index();
+        slow(&set, Duration::from_millis(60));
+        fade(&set, leader, 0, 0.5).await.expect("answered");
+        slow(&set, Duration::from_secs(sync));
+        sleep(Duration::from_secs(stall)).await;
+        slow(&set, Duration::ZERO);
+        // The syncs under way end, and those of a restamp each.
+        sleep(Duration::from_secs(sync + 3)).await;
+        assert_eq!(gains(&set), [Some(0.5); 3], "{follower}");
+        assert_eq!(repeated(&set, leader, first), 0, "{follower}");
+    }
+}
+
+/// Two re-routes late in one stall are each in the engines of the leader
+/// and the baseline after it, and in another replica's or held unresolved
+/// there: restamping one does not make the state forget the other.
+#[tokio::test(start_paused = true)]
+async fn two_late_routes_outlive_a_stall() {
+    // No other leader is elected in the stall.
+    let (set, leader) = named_set_electing(false, 20_000).await;
+    slow(&set, Duration::from_millis(60));
+    for (key, route) in [("0", "route 0 c"), ("1", "route 1 d")] {
+        let r = set.replica(leader).clone();
+        tokio::spawn(async move { r.submit(&owner("s"), key, Bytes::from(route)).await });
+        sleep(Duration::from_millis(50)).await;
+    }
+    slow(&set, Duration::from_secs(12));
+    sleep(Duration::from_secs(12)).await;
+    slow(&set, Duration::ZERO);
+    sleep(Duration::from_secs(29)).await;
+    // Each with the last restamp behind it.
+    let mut routes: Vec<(u64, u64)> = Vec::new();
+    let store = set.replica(leader).store();
+    store.entries_after(0, |id, r: &Request| match r.body {
+        Body::Commands(_) => routes.push((id.index, id.index)),
+        Body::Restamp { revision, .. } => {
+            for route in routes.iter_mut().filter(|route| route.1 == revision) {
+                route.1 = id.index;
+            }
+        }
+        _ => {}
+    });
+    let baseline = store.with_state(|sm| sm.baseline.as_ref().map(|b| b.replica));
+    assert_eq!(routes.len(), 2, "both committed");
+    for id in set.ids() {
+        let fake = set.audio(id).lock();
+        // An engine rebuilt from the state starts with its routes.
+        let rebuilt = fake.rebuilt_with.last().map_or(0, |r| r.0);
+        for (slot, &(index, last)) in routes.iter().enumerate() {
+            let handed = (fake.appended.iter())
+                .flat_map(|(_, _, entries)| entries)
+                .any(|e| matches!(e, samplez::Entry::Route { slot: s, .. } if *s == slot));
+            // One that took the restamp late as the leader and the baseline
+            // were rebuilt past it holds it unresolved.
+            let held = id != leader && Some(id) != baseline && fake.core_unresolved.contains(&last);
+            assert!(handed || rebuilt >= index || held, "slot {slot} on {id}");
+        }
+    }
+}
+
+/// A late gain whose entry the log purged meanwhile is restamped on, by
+/// the leader that ordered it and by one whose log starts after it: only
+/// an engine body is given up after three restamps.
+#[tokio::test(start_paused = true)]
+async fn a_late_gain_outlives_its_purged_entry() {
+    for moves in [false, true] {
+        let (set, leader) = named_set(false).await;
+        slow(&set, Duration::from_millis(60));
+        fade(&set, leader, 0, 0.5).await.expect("answered");
+        // Commits past every lead: late, restamp after restamp.
+        slow(&set, Duration::from_millis(600));
+        sleep(Duration::from_secs(4)).await;
+        let of = set.replica(leader).store().applied_index();
+        for id in set.ids() {
+            set.replica(id).raft().trigger().snapshot().await.unwrap();
+        }
+        sleep(Duration::from_secs(2)).await;
+        for id in set.ids() {
+            let raft = set.replica(id).raft();
+            raft.trigger().purge_log(of).await.unwrap();
+        }
+        sleep(Duration::from_secs(2)).await;
+        let purged = |id| set.replica(id).store().purged_index();
+        assert!(set.ids().all(|id| purged(id) >= of), "purged");
+        if moves {
+            // The others elect one once the leader's lease is over.
+            set.ids()
+                .filter(|&id| id != leader)
+                .for_each(|id| set.net.cut_raft(leader, id));
+            sleep(Duration::from_secs(12)).await;
+            set.net.heal();
+        }
+        sleep(Duration::from_secs(3)).await;
+        assert_eq!(set.leader().await != leader, moves);
+        assert_eq!(gains(&set), [None; 3], "still late");
+        slow(&set, Duration::ZERO);
+        sleep(Duration::from_secs(4)).await;
+        assert_eq!(gains(&set), [Some(0.5); 3], "{moves}");
+    }
+}
+
+/// A decision still being written is not written again: the log holds it
+/// only after its sync.
+#[tokio::test(start_paused = true)]
+async fn a_decision_being_written_is_not_written_again() {
+    let (set, leader) = named_set(false).await;
+    let first = set.replica(leader).store().applied_index();
+    slow(&set, Duration::from_millis(470));
+    for k in 1..=16u32 {
+        let (r, gain) = (set.replica(leader).clone(), k as f32 / 32.0);
+        tokio::spawn(async move {
+            let command = Bytes::from(format!("fader 0 {gain}"));
+            r.submit(&owner("s"), &k.to_string(), command).await
+        });
+        sleep(Duration::from_millis(200)).await;
+    }
+    sleep(Duration::from_secs(8)).await;
+    assert_eq!(set.leader().await, leader);
+    assert_eq!(repeated(&set, leader, first), 0);
+}
+
+/// A decision appended again, as one that waited for the writer longer
+/// than it counts as in flight is, is dropped: a second one on an entry
+/// contradicts every replica that took the first.
+#[tokio::test(start_paused = true)]
+async fn a_decision_made_twice_is_written_once() {
+    let (set, leader) = named_set(false).await;
+    slow(&set, Duration::from_millis(60));
+    let first = set.replica(leader).store().applied_index();
+    fade(&set, leader, 0, 0.5).await.expect("answered");
+    sleep(Duration::from_millis(500)).await;
+    let decisions = || {
+        let mut out = Vec::new();
+        (set.replica(leader).store()).entries_after(first, |_, r: &Request| {
+            if r.body.decides().is_some() {
+                out.push(r.body.clone());
+            }
+        });
+        out
+    };
+    let made = decisions();
+    assert!(!made.is_empty());
+    set.replica(leader).append(made[0].clone()).expect("queued");
+    sleep(Duration::from_secs(1)).await;
+    for id in set.ids() {
+        let m = set.replica(id).contact_metrics().unwrap();
+        assert_eq!(m.contradicted, 0, "{id} contradicted");
+        assert!(committing(&set, id), "{id} committing");
+    }
+    assert_eq!(decisions(), made);
 }
