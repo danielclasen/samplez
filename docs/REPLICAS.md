@@ -319,6 +319,16 @@ just before it can have two tries refused, each a further draw from
 follower's vote the set is up to twice `election_max`, 1200 ms at the
 defaults, plus two vote rounds later in electing its leader.
 
+An entry commits after two log syncs, the leader's and a follower's. A
+decision on a late entry is stamped at most 114 ms ahead
+(`max_apply_lead` and 64 ms more). Where syncs take about 60 ms or
+longer it is late in turn, and while the baseline names a replica that
+does not lead, each late command draws up to three restamps and a void,
+ordered before the commands behind it. Measured with syncs of 60 ms and
+a pause of 100 ms between commands, commands then waited longer and
+longer, up to the write timeout, and some failed. A set that forms on
+such a disk can start in that state.
+
 `samplez_replica::contact::Timing` sets contact's timers;
 `Timing::defaults` gives:
 
