@@ -1,7 +1,6 @@
 //! The log, vote, committed log id and snapshot on the replica's volume,
-//! with the state machine beside them: openraft 0.9's [`RaftStorage`],
-//! which [`openraft::storage::Adaptor`] splits into its log store and state
-//! machine (the split traits are sealed without the `storage-v2` feature).
+//! with the state machine beside them: openraft's log store, and through
+//! [`Machine`] its state machine.
 //!
 //! `log` is an append-only file of frames, one per write, each a length,
 //! a CRC-32C of its body and the body, the records of that write. A tail
@@ -16,32 +15,33 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Read, Write};
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use openraft::storage::{LogState, RaftLogReader, RaftSnapshotBuilder, RaftStorage, Snapshot};
-use openraft::{
-    AnyError, BasicNode, EntryPayload, LogId, OptionalSend, SnapshotMeta, StorageError,
-    StorageIOError, StoredMembership, Vote,
+use futures_util::future::BoxFuture;
+use futures_util::{Stream, TryStreamExt};
+use openraft::storage::{
+    EntryResponder, IOFlushed, LogState, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder,
+    RaftStateMachine,
 };
+use openraft::{EntryPayload, OptionalSend};
 use serde::{Deserialize, Serialize};
 
 use crate::dedup::Limits;
-use crate::entry::{Body, NodeId, Request, Response};
+use crate::entry::{Body, Request, Response};
 use crate::lock_watch::{
     ProductCode, WatchedGuard, WatchedMutex, WatchedReadGuard, WatchedRwLock, WatchedWriteGuard,
     assert_no_product_code,
 };
+use crate::raft_types::{Entry, LogId, Snapshot, SnapshotMeta, StoredMembership, Vote};
 use crate::snapshot::{
     StoredEntry, StoredLogId, StoredMembershipConfig, StoredPayload, StoredSnapshot, StoredVote,
 };
 use crate::state_machine::{Factory, Product, StateMachine};
 use crate::{MAX_APPEND_BYTES, TypeConfig};
-
-type Error = StorageError<NodeId>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum Record {
@@ -187,13 +187,8 @@ async fn blocking<T: Send + 'static>(
         .map_err(io::Error::other)?
 }
 
-fn io_error<E: std::error::Error + 'static>(
-    make: impl FnOnce(AnyError) -> StorageIOError<NodeId>,
-    e: &E,
-) -> Error {
-    StorageError::IO {
-        source: make(AnyError::new(e)),
-    }
+fn invalid(e: &dyn std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }
 
 /// The CRC-32C (Castagnoli) table, reflected.
@@ -778,7 +773,7 @@ impl<P: Product> RaftLogReader<TypeConfig> for Store<P> {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<openraft::Entry<TypeConfig>>, Error> {
+    ) -> io::Result<Vec<Entry>> {
         Ok(self
             .lock()
             .log
@@ -790,11 +785,7 @@ impl<P: Product> RaftLogReader<TypeConfig> for Store<P> {
     /// The entries of `[start, end)` up to [`MAX_APPEND_BYTES`] of
     /// commands beside the first, which is always taken: what one
     /// AppendEntries carries.
-    async fn limited_get_log_entries(
-        &mut self,
-        start: u64,
-        end: u64,
-    ) -> Result<Vec<openraft::Entry<TypeConfig>>, Error> {
+    async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> io::Result<Vec<Entry>> {
         let inner = self.lock();
         let mut bytes = 0;
         Ok(inner
@@ -807,6 +798,10 @@ impl<P: Product> RaftLogReader<TypeConfig> for Store<P> {
             })
             .map(|(_, (_, e))| e.into())
             .collect())
+    }
+
+    async fn read_vote(&mut self) -> io::Result<Option<Vote>> {
+        Ok(self.lock().vote.map(Vote::from))
     }
 }
 
@@ -823,8 +818,10 @@ fn command_bytes(entry: &StoredEntry) -> usize {
 }
 
 impl<P: Product> RaftSnapshotBuilder<TypeConfig> for Store<P> {
+    type SnapshotData = Vec<u8>;
+
     /// Takes the state under the lock and encodes and writes it after.
-    async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, Error> {
+    async fn build_snapshot(&mut self) -> io::Result<Snapshot> {
         let _building = self.snapshots.lock().await;
         let (dir, snapshot) = {
             let mut inner = self.lock();
@@ -851,61 +848,49 @@ impl<P: Product> RaftSnapshotBuilder<TypeConfig> for Store<P> {
             (inner.dir.clone(), snapshot)
         };
         let bytes = serde_json::to_vec(&snapshot).expect("snapshots encode");
-        let bytes = blocking(move || replace(&dir, "snapshot", &bytes).map(|()| bytes))
-            .await
-            .map_err(|e| io_error(|a| StorageIOError::write_snapshot(None, a), &e))?;
+        let bytes = blocking(move || replace(&dir, "snapshot", &bytes).map(|()| bytes)).await?;
         let meta = meta(&snapshot);
         self.lock().snapshot = Some(snapshot);
         Ok(Snapshot {
             meta,
-            snapshot: Box::new(Cursor::new(bytes)),
+            snapshot: bytes,
         })
     }
 }
 
-fn meta(snapshot: &StoredSnapshot) -> SnapshotMeta<NodeId, BasicNode> {
+fn meta(snapshot: &StoredSnapshot) -> SnapshotMeta {
     SnapshotMeta {
         last_log_id: snapshot.last_applied.map(LogId::from),
         last_membership: snapshot.membership.stored(),
-        snapshot_id: snapshot.id.clone(),
     }
 }
 
-impl<P: Product> RaftStorage<TypeConfig> for Store<P> {
+impl<P: Product> RaftLogStorage<TypeConfig> for Store<P> {
     type LogReader = Self;
-    type SnapshotBuilder = Self;
 
-    async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), Error> {
+    async fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
         let vote = StoredVote::from(vote);
-        self.write(&[Record::Vote(vote)], true)
-            .await
-            .map_err(|e| io_error(StorageIOError::write_vote, &e))?;
+        self.write(&[Record::Vote(vote)], true).await?;
         self.lock().vote = Some(vote);
         Ok(())
     }
 
-    async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, Error> {
-        Ok(self.lock().vote.map(Vote::from))
-    }
-
     /// Written with no fsync of its own: the next log write's fsync covers
     /// it, and a process that dies before keeps it in the page cache.
-    async fn save_committed(&mut self, committed: Option<LogId<NodeId>>) -> Result<(), Error> {
+    async fn save_committed(&mut self, committed: Option<LogId>) -> io::Result<()> {
         let committed = committed.as_ref().map(StoredLogId::from);
-        self.write(&[Record::Committed(committed)], false)
-            .await
-            .map_err(|e| io_error(StorageIOError::write_logs, &e))?;
+        self.write(&[Record::Committed(committed)], false).await?;
         self.lock().committed = committed;
         Ok(())
     }
 
     /// The saved id, capped at the last entry the store holds, so it never
     /// names entries a crash lost.
-    async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, Error> {
+    async fn read_committed(&mut self) -> io::Result<Option<LogId>> {
         Ok(self.lock().capped_committed().map(LogId::from))
     }
 
-    async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, Error> {
+    async fn get_log_state(&mut self) -> io::Result<LogState<TypeConfig>> {
         let inner = self.lock();
         Ok(LogState {
             last_purged_log_id: inner.last_purged.map(LogId::from),
@@ -917,16 +902,35 @@ impl<P: Product> RaftStorage<TypeConfig> for Store<P> {
         self.clone()
     }
 
-    async fn append_to_log<I>(&mut self, entries: I) -> Result<(), Error>
+    async fn append<I>(&mut self, entries: I, flushed: IOFlushed<TypeConfig>) -> io::Result<()>
     where
-        I: IntoIterator<Item = openraft::Entry<TypeConfig>> + OptionalSend,
+        I: IntoIterator<Item = Entry> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        self.append_to_log(entries).await?;
+        flushed.io_completed(Ok(()));
+        Ok(())
+    }
+
+    async fn truncate_after(&mut self, last: Option<LogId>) -> io::Result<()> {
+        self.truncate_from(last.map_or(0, |id| id.index + 1)).await
+    }
+
+    async fn purge(&mut self, upto: LogId) -> io::Result<()> {
+        self.purge_logs_upto(upto).await
+    }
+}
+
+/// The state machine and the log writes behind openraft's traits.
+impl<P: Product> Store<P> {
+    pub(crate) async fn append_to_log<I>(&mut self, entries: I) -> io::Result<()>
+    where
+        I: IntoIterator<Item = Entry>,
     {
         let entries: Vec<StoredEntry> =
             entries.into_iter().map(|e| StoredEntry::from(&e)).collect();
         let records: Vec<Record> = entries.iter().cloned().map(Record::Entry).collect();
-        self.write(&records, true)
-            .await
-            .map_err(|e| io_error(StorageIOError::write_logs, &e))?;
+        self.write(&records, true).await?;
         let mut inner = self.lock();
         for entry in entries {
             inner.log.insert(entry.log_id.index, entry);
@@ -934,15 +938,13 @@ impl<P: Product> RaftStorage<TypeConfig> for Store<P> {
         Ok(())
     }
 
-    async fn delete_conflict_logs_since(&mut self, log_id: LogId<NodeId>) -> Result<(), Error> {
-        self.write(&[Record::Truncate(log_id.index)], true)
-            .await
-            .map_err(|e| io_error(StorageIOError::write_logs, &e))?;
-        self.lock().log.split_off(&log_id.index);
+    async fn truncate_from(&mut self, since: u64) -> io::Result<()> {
+        self.write(&[Record::Truncate(since)], true).await?;
+        self.lock().log.split_off(&since);
         Ok(())
     }
 
-    async fn purge_logs_upto(&mut self, log_id: LogId<NodeId>) -> Result<(), Error> {
+    async fn purge_logs_upto(&mut self, log_id: LogId) -> io::Result<()> {
         let upto = StoredLogId::from(&log_id);
         let (dir, out) = {
             let inner = self.lock();
@@ -952,28 +954,23 @@ impl<P: Product> RaftStorage<TypeConfig> for Store<P> {
             replace(&dir, "log", &out)?;
             OpenOptions::new().append(true).open(dir.join("log"))
         })
-        .await
-        .map_err(|e| io_error(StorageIOError::write_logs, &e))?;
+        .await?;
         let mut inner = self.lock();
         inner.purge(upto);
         inner.file = Arc::new(file);
         Ok(())
     }
 
-    async fn last_applied_state(
-        &mut self,
-    ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>), Error> {
+    fn last_applied_state(&self) -> (Option<LogId>, StoredMembership) {
         let applied = self.read();
-        Ok((
+        (
             applied.last_applied.map(LogId::from),
             applied.membership.stored(),
-        ))
+        )
     }
 
-    async fn apply_to_state_machine(
-        &mut self,
-        entries: &[openraft::Entry<TypeConfig>],
-    ) -> Result<Vec<Response>, Error> {
+    /// Applies `entries` in one hold of the gate; a response each.
+    fn apply_to_state_machine(&self, entries: &[Entry]) -> Vec<Response> {
         let _gate = self.gate(true);
         let mut applied = self.change();
         let _product = ProductCode::enter();
@@ -993,30 +990,11 @@ impl<P: Product> RaftStorage<TypeConfig> for Store<P> {
                 }
             });
         }
-        Ok(responses)
+        responses
     }
 
-    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        self.clone()
-    }
-
-    async fn begin_receiving_snapshot(&mut self) -> Result<Box<Cursor<Vec<u8>>>, Error> {
-        Ok(Box::new(Cursor::new(Vec::new())))
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
-        snapshot: Box<Cursor<Vec<u8>>>,
-    ) -> Result<(), Error> {
-        let bytes = snapshot.into_inner();
-        let read_error = |e: &dyn std::fmt::Display| StorageError::IO {
-            source: StorageIOError::read_snapshot(
-                Some(meta.signature()),
-                AnyError::error(e.to_string()),
-            ),
-        };
-        let stored: StoredSnapshot = serde_json::from_slice(&bytes).map_err(|e| read_error(&e))?;
+    async fn install_snapshot(&self, bytes: Vec<u8>) -> io::Result<()> {
+        let stored: StoredSnapshot = serde_json::from_slice(&bytes).map_err(|e| invalid(&e))?;
         // A state applied under another configuration is another state:
         // this replica stops rather than load it.
         if let Some(theirs) = stored.config
@@ -1028,7 +1006,7 @@ impl<P: Product> RaftStorage<TypeConfig> for Store<P> {
                 "a snapshot from a replica of another product configuration"
             );
             (self.on_mismatch)(self.config, theirs);
-            return Err(read_error(&format!(
+            return Err(invalid(&format!(
                 "the snapshot's product configuration hash {theirs} is not this \
                  replica's, {}",
                 self.config
@@ -1044,16 +1022,9 @@ impl<P: Product> RaftStorage<TypeConfig> for Store<P> {
         };
         let mut sm = StateMachine::new((self.factory)(), limits);
         sm.load(stored.state.clone(), limits)
-            .map_err(|e| read_error(&e))?;
+            .map_err(|e| invalid(&e))?;
         sm.records_from = stored.last_applied.map_or(0, |id| id.index);
-        blocking(move || replace(&dir, "snapshot", &bytes))
-            .await
-            .map_err(|e| {
-                io_error(
-                    |a| StorageIOError::write_snapshot(Some(meta.signature()), a),
-                    &e,
-                )
-            })?;
+        blocking(move || replace(&dir, "snapshot", &bytes)).await?;
         let gate = self.gate(true);
         let mut inner = self.lock();
         let mut applied = self.change();
@@ -1068,19 +1039,100 @@ impl<P: Product> RaftStorage<TypeConfig> for Store<P> {
         Ok(())
     }
 
-    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<TypeConfig>>, Error> {
+    fn current_snapshot(&self) -> Option<Snapshot> {
         // Sent under this replica's configuration: one changed with every
         // replica stopped applies to the saved state as its load does.
         let snapshot = self.lock().snapshot.clone().map(|s| StoredSnapshot {
             config: Some(self.config),
             ..s
         });
-        Ok(snapshot.map(|snapshot| Snapshot {
+        snapshot.map(|snapshot| Snapshot {
             meta: meta(&snapshot),
-            snapshot: Box::new(Cursor::new(
-                serde_json::to_vec(&snapshot).expect("snapshots encode"),
-            )),
-        }))
+            snapshot: serde_json::to_vec(&snapshot).expect("snapshots encode"),
+        })
+    }
+}
+
+/// A [`Store`]'s state machine without its product type, which openraft
+/// has in the type of its handle: the replica's tasks hold the handle and
+/// know no product.
+pub struct Machine(Arc<dyn Applies>);
+
+impl Machine {
+    pub(crate) fn new<P: Product>(store: Store<P>) -> Machine {
+        Machine(Arc::new(store))
+    }
+}
+
+/// What [`Machine`] needs of a [`Store`].
+trait Applies: Send + Sync {
+    fn applied(&self) -> (Option<LogId>, StoredMembership);
+    fn apply(&self, entries: &[Entry]) -> Vec<Response>;
+    fn build(&self) -> BoxFuture<'_, io::Result<Snapshot>>;
+    fn install(&self, bytes: Vec<u8>) -> BoxFuture<'_, io::Result<()>>;
+    fn current(&self) -> Option<Snapshot>;
+}
+
+impl<P: Product> Applies for Store<P> {
+    fn applied(&self) -> (Option<LogId>, StoredMembership) {
+        self.last_applied_state()
+    }
+    fn apply(&self, entries: &[Entry]) -> Vec<Response> {
+        self.apply_to_state_machine(entries)
+    }
+    fn build(&self) -> BoxFuture<'_, io::Result<Snapshot>> {
+        let mut store = self.clone();
+        Box::pin(async move { store.build_snapshot().await })
+    }
+    fn install(&self, bytes: Vec<u8>) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(self.install_snapshot(bytes))
+    }
+    fn current(&self) -> Option<Snapshot> {
+        self.current_snapshot()
+    }
+}
+
+impl RaftSnapshotBuilder<TypeConfig> for Machine {
+    type SnapshotData = Vec<u8>;
+
+    async fn build_snapshot(&mut self) -> io::Result<Snapshot> {
+        self.0.build().await
+    }
+}
+
+impl RaftStateMachine<TypeConfig> for Machine {
+    type SnapshotData = Vec<u8>;
+    type SnapshotBuilder = Machine;
+
+    async fn applied_state(&mut self) -> io::Result<(Option<LogId>, StoredMembership)> {
+        Ok(self.0.applied())
+    }
+
+    async fn apply<S>(&mut self, entries: S) -> io::Result<()>
+    where
+        S: Stream<Item = io::Result<EntryResponder<TypeConfig>>> + Unpin + OptionalSend,
+    {
+        let (entries, responders): (Vec<_>, Vec<_>) =
+            entries.try_collect::<Vec<_>>().await?.into_iter().unzip();
+        // Answered once every entry is applied, with no lock held.
+        for (response, responder) in self.0.apply(&entries).into_iter().zip(responders) {
+            if let Some(responder) = responder {
+                responder.send(response);
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_snapshot_builder(&mut self) -> Machine {
+        Machine(self.0.clone())
+    }
+
+    async fn install_snapshot(&mut self, _: &SnapshotMeta, snapshot: Vec<u8>) -> io::Result<()> {
+        self.0.install(snapshot).await
+    }
+
+    async fn get_current_snapshot(&mut self) -> io::Result<Option<Snapshot>> {
+        Ok(self.0.current())
     }
 }
 
@@ -1091,8 +1143,8 @@ mod tests {
 
     use super::*;
     use crate::entry::{Body, Request};
+    use crate::raft_types::CommittedLeaderId;
     use crate::state_machine::tests::{Paths, command};
-    use openraft::CommittedLeaderId;
 
     fn dir(name: &str) -> PathBuf {
         let dir =
@@ -1134,7 +1186,7 @@ mod tests {
         });
         inside.recv().unwrap();
         store.append_to_log(vec![entry(1)]).await.unwrap();
-        store.apply_to_state_machine(&[entry(1)]).await.unwrap();
+        store.apply_to_state_machine(&[entry(1)]);
         let (applied, _, _, at) = read.join().unwrap();
         assert_eq!(
             (applied, at),
@@ -1314,10 +1366,11 @@ mod tests {
                 .build()
                 .unwrap();
             store.with_state(|_| {
-                let mut store = store.clone();
+                let store = store.clone();
                 runtime
-                    .block_on(store.apply_to_state_machine(&[entry(1)]))
-                    .is_ok()
+                    .block_on(async { store.apply_to_state_machine(&[entry(1)]) })
+                    .len()
+                    == 1
             })
         });
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1353,9 +1406,15 @@ mod tests {
         store.read_state(|_, _| store.with_state(|sm| sm.floor));
     }
 
-    fn entry(index: u64) -> openraft::Entry<TypeConfig> {
-        openraft::Entry {
-            log_id: LogId::new(CommittedLeaderId::new(1, 0), index),
+    fn entry(index: u64) -> Entry {
+        Entry {
+            log_id: LogId::new(
+                CommittedLeaderId {
+                    term: 1,
+                    node_id: 0,
+                },
+                index,
+            ),
             payload: EntryPayload::Normal(Request {
                 stamp: index * 48,
                 body: Body::Commands(vec![command(
@@ -1367,8 +1426,14 @@ mod tests {
         }
     }
 
-    fn id(index: u64) -> LogId<NodeId> {
-        LogId::new(CommittedLeaderId::new(1, 0), index)
+    fn id(index: u64) -> LogId {
+        LogId::new(
+            CommittedLeaderId {
+                term: 1,
+                node_id: 0,
+            },
+            index,
+        )
     }
 
     /// Replaying a long log with no snapshot holds no watched lock: the
@@ -1444,10 +1509,7 @@ mod tests {
         };
         let entries = vec![down(1, 4800), down(2, 960), down(3, 9600)];
         store.append_to_log(entries.clone()).await.expect("append");
-        store
-            .apply_to_state_machine(&entries[..1])
-            .await
-            .expect("apply");
+        store.apply_to_state_machine(&entries[..1]);
         assert_eq!(
             [
                 store.floor_before(2),
@@ -1459,10 +1521,7 @@ mod tests {
         // Entry 2 asks for 960 and applies at 4800: pending above 2400,
         // as are the record of entry 1 and entry 3.
         assert_eq!(store.pending_above(2400), 3);
-        store
-            .apply_to_state_machine(&entries[1..])
-            .await
-            .expect("apply");
+        store.apply_to_state_machine(&entries[1..]);
         assert_eq!(store.with_state(|sm| sm.floor), 9600);
         let mut records = Vec::new();
         assert!(store.records(0, 3, |i, r| records.push((i, r.at_index))));
@@ -1490,7 +1549,7 @@ mod tests {
             let mut c = command("s", &index.to_string(), "");
             c.body = vec![b'x'; size - c.size()];
             assert_eq!(c.size(), size);
-            openraft::Entry {
+            Entry {
                 log_id: id(index),
                 payload: EntryPayload::Normal(Request {
                     stamp: 0,
@@ -1530,10 +1589,7 @@ mod tests {
             .await
             .expect("append");
         store.save_committed(Some(id(4))).await.expect("committed");
-        store
-            .delete_conflict_logs_since(id(5))
-            .await
-            .expect("truncate");
+        store.truncate_after(Some(id(4))).await.expect("truncate");
         drop(store);
         let mut store = open(&dir);
         assert_eq!(
@@ -1764,23 +1820,14 @@ mod tests {
         let entries: Vec<_> = (1..=3).map(entry).collect();
         store.append_to_log(entries.clone()).await.expect("append");
         store.save_committed(Some(id(2))).await.expect("committed");
-        store
-            .apply_to_state_machine(&entries[..1])
-            .await
-            .expect("apply");
+        store.apply_to_state_machine(&entries[..1]);
         assert!(!store.caught_up(), "entry 2 is committed, not applied");
-        store
-            .apply_to_state_machine(&entries[1..2])
-            .await
-            .expect("apply");
+        store.apply_to_state_machine(&entries[1..2]);
         assert!(store.caught_up(), "entry 3 is not committed");
         // An id past the entries held counts up to the last one.
         store.save_committed(Some(id(9))).await.expect("committed");
         assert!(!store.caught_up());
-        store
-            .apply_to_state_machine(&entries[2..])
-            .await
-            .expect("apply");
+        store.apply_to_state_machine(&entries[2..]);
         assert!(store.caught_up());
     }
 
@@ -1790,7 +1837,7 @@ mod tests {
         let mut store = open(&dir);
         let entries: Vec<_> = (1..=3).map(entry).collect();
         store.append_to_log(entries.clone()).await.expect("append");
-        store.apply_to_state_machine(&entries).await.expect("apply");
+        store.apply_to_state_machine(&entries);
         let snapshot = store.build_snapshot().await.expect("build");
         let saved = store.with_state(super::super::state_machine::StateMachine::save);
         drop(store);
@@ -1801,9 +1848,9 @@ mod tests {
             saved
         );
 
-        let mut other = open(&super::tests::dir("snap-install"));
+        let other = open(&super::tests::dir("snap-install"));
         other
-            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .install_snapshot(snapshot.snapshot)
             .await
             .expect("install");
         assert_eq!(
@@ -1819,13 +1866,17 @@ mod tests {
         let mut store = open(&dir);
         let entries: Vec<_> = (1..=3).map(entry).collect();
         store.append_to_log(entries.clone()).await.expect("append");
-        store.apply_to_state_machine(&entries).await.expect("apply");
-        let first = store.build_snapshot().await.expect("build").meta;
+        store.apply_to_state_machine(&entries);
+        let first = stored(&store.build_snapshot().await.expect("build"));
         drop(store);
         let mut store = open(&dir);
-        let second = store.build_snapshot().await.expect("build").meta;
-        assert_eq!(first.last_log_id, second.last_log_id);
-        assert_ne!(first.snapshot_id, second.snapshot_id);
+        let second = stored(&store.build_snapshot().await.expect("build"));
+        assert_eq!(first.last_applied, second.last_applied);
+        assert_ne!(first.id, second.id);
+    }
+
+    fn stored(snapshot: &Snapshot) -> StoredSnapshot {
+        serde_json::from_slice(&snapshot.snapshot).expect("decodes")
     }
 
     fn open_as(dir: &Path, config: u64) -> Store<Paths> {
@@ -1844,11 +1895,11 @@ mod tests {
         let mut store = open_as(&dir("cfg-from"), 7);
         let entries: Vec<_> = (1..=3).map(entry).collect();
         store.append_to_log(entries.clone()).await.expect("append");
-        store.apply_to_state_machine(&entries).await.expect("apply");
+        store.apply_to_state_machine(&entries);
         let snapshot = store.build_snapshot().await.expect("build");
-        let mut other = open_as(&dir("cfg-to"), 7);
+        let other = open_as(&dir("cfg-to"), 7);
         other
-            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .install_snapshot(snapshot.snapshot)
             .await
             .expect("install");
         assert_eq!(other.applied_index(), 3);
@@ -1865,19 +1916,17 @@ mod tests {
         let mut store = open_as(&dir("cfg-other-from"), 8);
         let entries: Vec<_> = (1..=3).map(entry).collect();
         store.append_to_log(entries.clone()).await.expect("append");
-        store.apply_to_state_machine(&entries).await.expect("apply");
+        store.apply_to_state_machine(&entries);
         let snapshot = store.build_snapshot().await.expect("build");
         let to = dir("cfg-other-to");
         let ended = Arc::new(Mutex::new(Vec::new()));
         let seen = ended.clone();
-        let mut other = open_as(&to, 7).on_config_mismatch(move |ours, theirs| {
+        let other = open_as(&to, 7).on_config_mismatch(move |ours, theirs| {
             seen.lock().unwrap().push((ours, theirs));
         });
         let before = other.with_state(super::super::state_machine::StateMachine::save);
-        let bytes = snapshot.snapshot.into_inner();
-        let installed = other
-            .install_snapshot(&snapshot.meta, Box::new(Cursor::new(bytes.clone())))
-            .await;
+        let bytes = snapshot.snapshot;
+        let installed = other.install_snapshot(bytes.clone()).await;
         assert!(installed.is_err());
         assert_eq!(*ended.lock().unwrap(), [(7, 8)], "the process ends");
         assert_eq!(other.applied_index(), 0);
@@ -1887,9 +1936,9 @@ mod tests {
         );
         assert_eq!(other.installs(), 0);
         drop(other);
-        let mut restarted = open_as(&to, 8);
+        let restarted = open_as(&to, 8);
         restarted
-            .install_snapshot(&snapshot.meta, Box::new(Cursor::new(bytes)))
+            .install_snapshot(bytes)
             .await
             .expect("installs under the set's configuration");
         assert_eq!(restarted.applied_index(), 3);
@@ -1941,40 +1990,30 @@ mod tests {
         let mut store = open_as(&dir_from, 7);
         let entries: Vec<_> = (1..=3).map(entry).collect();
         store.append_to_log(entries.clone()).await.expect("append");
-        store.apply_to_state_machine(&entries).await.expect("apply");
+        store.apply_to_state_machine(&entries);
         store.build_snapshot().await.expect("build");
         drop(store);
-        let mut store = open_as(&dir_from, 9);
+        let store = open_as(&dir_from, 9);
         assert_eq!(
             store.snapshot_config(),
             Some(7),
             "built under 7, read at open"
         );
-        let current = store
-            .get_current_snapshot()
-            .await
-            .expect("read")
-            .expect("a snapshot");
-        let sent: StoredSnapshot =
-            serde_json::from_slice(current.snapshot.get_ref()).expect("decodes");
+        let current = store.current_snapshot().expect("a snapshot");
+        let sent: StoredSnapshot = serde_json::from_slice(&current.snapshot).expect("decodes");
         assert_eq!(sent.config, Some(9));
-        let mut other = open_as(&dir("cfg-sent-to"), 9);
+        let other = open_as(&dir("cfg-sent-to"), 9);
         other
-            .install_snapshot(&current.meta, current.snapshot)
+            .install_snapshot(current.snapshot)
             .await
             .expect("install");
         let unrecorded = StoredSnapshot {
             config: None,
             ..sent
         };
-        let mut third = open_as(&dir("cfg-sent-none"), 9);
+        let third = open_as(&dir("cfg-sent-none"), 9);
         third
-            .install_snapshot(
-                &current.meta,
-                Box::new(Cursor::new(
-                    serde_json::to_vec(&unrecorded).expect("encodes"),
-                )),
-            )
+            .install_snapshot(serde_json::to_vec(&unrecorded).expect("encodes"))
             .await
             .expect("install");
     }
@@ -1986,10 +2025,10 @@ mod tests {
         let mut store = open(&dir("snap-bad-from"));
         let entries: Vec<_> = (1..=3).map(entry).collect();
         store.append_to_log(entries.clone()).await.expect("append");
-        store.apply_to_state_machine(&entries).await.expect("apply");
+        store.apply_to_state_machine(&entries);
         let snapshot = store.build_snapshot().await.expect("build");
         let mut stored: StoredSnapshot =
-            serde_json::from_slice(snapshot.snapshot.get_ref()).expect("decodes");
+            serde_json::from_slice(&snapshot.snapshot).expect("decodes");
         stored.state.product = b"not the product's state".to_vec();
         let to = dir("snap-bad-to");
         let mut other = open(&to);
@@ -1997,18 +2036,12 @@ mod tests {
             .append_to_log(entries[..1].to_vec())
             .await
             .expect("append");
-        other
-            .apply_to_state_machine(&entries[..1])
-            .await
-            .expect("apply");
+        other.apply_to_state_machine(&entries[..1]);
         other.build_snapshot().await.expect("build");
         let file = fs::read(to.join("snapshot")).expect("snapshot");
         let before = other.with_state(super::super::state_machine::StateMachine::save);
         let installed = other
-            .install_snapshot(
-                &snapshot.meta,
-                Box::new(Cursor::new(serde_json::to_vec(&stored).expect("encodes"))),
-            )
+            .install_snapshot(serde_json::to_vec(&stored).expect("encodes"))
             .await;
         assert!(installed.is_err());
         assert_eq!(fs::read(to.join("snapshot")).expect("snapshot"), file);
@@ -2027,15 +2060,13 @@ mod tests {
         let mut store = open(&dir("snap-from"));
         let entries: Vec<_> = (1..=3).map(entry).collect();
         store.append_to_log(entries.clone()).await.expect("append");
-        store.apply_to_state_machine(&entries).await.expect("apply");
+        store.apply_to_state_machine(&entries);
         let snapshot = store.build_snapshot().await.expect("build");
         let to = dir("snap-readonly");
-        let mut other = open(&to);
+        let other = open(&to);
         let before = other.with_state(super::super::state_machine::StateMachine::save);
         fs::set_permissions(&to, fs::Permissions::from_mode(0o555)).expect("read-only");
-        let installed = other
-            .install_snapshot(&snapshot.meta, snapshot.snapshot)
-            .await;
+        let installed = other.install_snapshot(snapshot.snapshot).await;
         fs::set_permissions(&to, fs::Permissions::from_mode(0o755)).expect("writable");
         assert!(installed.is_err());
         assert_eq!(other.applied_index(), 0);
@@ -2043,5 +2074,88 @@ mod tests {
             other.with_state(super::super::state_machine::StateMachine::save),
             before
         );
+    }
+
+    /// The files of raft version 1 decode, and encode again through
+    /// openraft's types to the bytes they are: a replica of version 1
+    /// reads what version 2 writes. The second log holds a membership
+    /// with a learner, a joint one and a truncated entry.
+    ///
+    /// `membership/log` was written by a test in this module at v0.30.0,
+    /// on openraft 0.9.26, through its `Store`: at index 0 the voters 0, 1
+    /// and 2; the committed vote of term 1; an entry at 1; at 2 the same
+    /// voters with learner 3; at 3 the joint change to 0, 1 and 3; the
+    /// committed id 3; at 4 those voters alone; an entry at 5, truncated
+    /// and appended again.
+    #[test]
+    fn the_files_of_raft_version_1_encode_to_the_same_bytes() {
+        let from = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/raft-v1");
+        let logs = ["0/log", "membership/log"]
+            .map(|log| std::fs::read(Path::new(from).join(log)).expect("the log"));
+        let mut kinds = std::collections::BTreeSet::new();
+        for log in &logs {
+            encodes_the_same(log, &mut kinds);
+        }
+        assert_eq!(
+            kinds.into_iter().collect::<Vec<_>>(),
+            [
+                "committed",
+                "entry",
+                "joint",
+                "learner",
+                "purge",
+                "truncate",
+                "vote"
+            ]
+        );
+    }
+
+    fn encodes_the_same(log: &[u8], kinds: &mut std::collections::BTreeSet<&str>) {
+        let mut at = 0;
+        while at < log.len() {
+            let body = frame_at(log, at).expect("a whole frame");
+            let records: Vec<Record> = serde_json::from_slice(body).expect("decodes");
+            let again: Vec<Record> = records
+                .iter()
+                .map(|record| match record {
+                    Record::Vote(vote) => Record::Vote(StoredVote::from(&Vote::from(*vote))),
+                    Record::Committed(id) => {
+                        Record::Committed(id.map(|id| StoredLogId::from(&LogId::from(id))))
+                    }
+                    Record::Entry(e) => Record::Entry(StoredEntry::from(&Entry::from(e))),
+                    Record::Purge(id) => Record::Purge(StoredLogId::from(&LogId::from(*id))),
+                    Record::Truncate(index) => Record::Truncate(*index),
+                })
+                .collect();
+            for record in &again {
+                let Record::Entry(StoredEntry {
+                    payload: crate::snapshot::StoredPayload::Membership(m),
+                    ..
+                }) = record
+                else {
+                    continue;
+                };
+                if m.configs.len() > 1 {
+                    kinds.insert("joint");
+                }
+                if (m.nodes.keys()).any(|id| !m.configs.iter().any(|c| c.contains(id))) {
+                    kinds.insert("learner");
+                }
+            }
+            kinds.extend(again.iter().map(|r| match r {
+                Record::Vote(_) => "vote",
+                Record::Committed(_) => "committed",
+                Record::Entry(_) => "entry",
+                Record::Purge(_) => "purge",
+                Record::Truncate(_) => "truncate",
+            }));
+            let mut bytes = Vec::new();
+            encode(&again, &mut bytes);
+            assert!(
+                log[at..].starts_with(&bytes),
+                "the frame at {at}: {again:?}"
+            );
+            at += bytes.len();
+        }
     }
 }

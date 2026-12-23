@@ -7,12 +7,12 @@
 //! everything compared with block deadlines, `CLOCK_MONOTONIC` (tokio's
 //! clock) for receipt ages and silence.
 
+use openraft::async_runtime::WatchReceiver as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use openraft::{BasicNode, RaftMetrics};
 use samplez::blocks::{BlockStatus, Cause, Ranks, Standing};
 use samplez::{Entry, ProductState};
 use tokio::sync::watch;
@@ -25,6 +25,7 @@ use crate::entry::{Baseline, Body, NodeId, PROTOCOL, Request};
 use crate::lock_watch::{WatchedGuard, WatchedMutex};
 use crate::log_store::Store;
 use crate::peer::{PeerRequest, PeerResponse};
+use crate::raft_types::{MetricsReceiver, RaftMetrics};
 use crate::rank::Baselines;
 use crate::report::{Carried, Echo, Heard, Histogram, Listed, MAX_LISTED, Own, Report, Slack};
 use crate::resync::{CoreReply, Failed, Missed, Resynced, Source};
@@ -287,7 +288,7 @@ pub struct Members {
 }
 
 impl Members {
-    pub fn of(metrics: &RaftMetrics<NodeId, BasicNode>) -> Members {
+    pub fn of(metrics: &RaftMetrics) -> Members {
         let membership = metrics.membership_config.membership();
         Members {
             configs: membership.get_joint_config().clone(),
@@ -4380,12 +4381,9 @@ pub enum StampRefusal {
 /// `contact`. The metrics guard is released before `contact` is locked: a
 /// read guard held while waiting on a busy lock would queue behind the
 /// metrics writer every other reader then queues behind.
-fn enter_term(
-    contact: &Contact,
-    metrics: &watch::Receiver<RaftMetrics<NodeId, BasicNode>>,
-) -> Members {
+fn enter_term(contact: &Contact, metrics: &MetricsReceiver) -> Members {
     let (members, term) = {
-        let seen = metrics.borrow();
+        let seen = metrics.borrow_watched();
         (Members::of(&seen), seen.current_term)
     };
     contact.in_term(term);
@@ -4425,7 +4423,7 @@ pub(crate) async fn run(
                 }
                 // Decisions are the leader's, and pause in an election.
                 if shared.leads() {
-                    let term = shared.raft.metrics().borrow().current_term;
+                    let term = shared.raft.metrics().borrow_watched().current_term;
                     for body in contact.decisions(term) {
                         let _ = queue.send(crate::Queued::Entry {
                             body,

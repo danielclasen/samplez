@@ -5,6 +5,7 @@
 
 mod harness;
 
+use openraft::async_runtime::WatchReceiver as _;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -253,7 +254,9 @@ async fn a_commit_learned_only_from_the_other_follower_leaves_the_entry_unresolv
     let (index, at) = append_ahead(&set, leader, a).await;
     // Nor do the leader's reports reach a: only b's do.
     set.net.cut_one_way(leader, a);
-    assert!(set.replica(b).raft().metrics().borrow().state != openraft::ServerState::Leader);
+    assert!(
+        set.replica(b).raft().metrics().borrow_watched().state != openraft::ServerState::Leader
+    );
     unresolved_though_known_committed(&set, a, index, at).await;
 }
 
@@ -264,6 +267,8 @@ async fn a_stalled_append_response_leaves_the_entry_unresolved_though_listed() {
     let mut others = set.ids().filter(|&id| id != leader);
     let (a, b) = (others.next().unwrap(), others.next().unwrap());
     set.net.hold_replies(leader, a);
+    // A heartbeat, sent beside the stalled append, would carry the commit.
+    set.net.drop_heartbeats(leader, a);
     let (index, at) = append_ahead(&set, leader, a).await;
     // The leader commits a second entry with b; a never receives it, so
     // the leader's committed id lies past a's log end.

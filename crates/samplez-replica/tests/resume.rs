@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use harness::{BLOCK, Options, Set};
 use samplez::blocks::{PAGE, Standing};
-use samplez_replica::contact::Timing;
+use samplez_replica::contact::{Timing, index_at};
 use samplez_replica::entry::Request;
 use samplez_replica::entry::{Baseline, Body, NodeId};
 use samplez_replica::membership::{Slot, node_id, slot_of};
@@ -221,6 +221,94 @@ async fn a_whole_set_restart_commits_again() {
     sleep(Duration::from_millis(100)).await;
     let now = due(&set, ids[0]) * BLOCK / PAGE - 2;
     pages_whole(&set, &ids, 0, first / PAGE, now);
+}
+
+/// The cold start after a full stop, all at once and one by one: no
+/// replica reads Ready alone, a majority does without the last one, and
+/// the last one follows.
+#[tokio::test(start_paused = true)]
+async fn a_cold_start_reads_ready_once_a_majority_runs() {
+    let ready = |set: &Set, id| set.replica(id).replica().ready;
+    for in_order in [false, true] {
+        let mut set = start(vec![a(0), a(1), a(2)], 1).await;
+        let ids = audio(&set);
+        until("committing", 5, || {
+            ids.iter().all(|&id| committing(&set, id))
+        })
+        .await;
+        for &id in &ids {
+            set.crash(id).await;
+        }
+        for (n, &id) in ids.iter().enumerate() {
+            set.restart(id).await;
+            if !in_order {
+                continue;
+            }
+            if n == 0 {
+                sleep(Duration::from_secs(5)).await;
+                assert!(!ready(&set, id), "ready alone");
+            } else {
+                until("ready with the ones before it", 10, || {
+                    ids[..=n].iter().all(|&id| ready(&set, id))
+                })
+                .await;
+            }
+        }
+        until("all ready", 10, || ids.iter().all(|&id| ready(&set, id))).await;
+    }
+}
+
+/// The majority of three voters moves to another raft version one voter
+/// at a time, over a replica left on the old one. Replicas of two raft
+/// versions exchange nothing, here every link between them cut. The old
+/// replica commits only blocks ending within w of the last report of the
+/// voter it lost, and that voter reports to the new side only once its
+/// new process runs, so the two sides never write at the same time.
+#[tokio::test(start_paused = true)]
+async fn the_sides_of_a_forced_raft_version_change_never_write_at_once() {
+    for last in [a(2), witness()] {
+        let (old, first) = (a(0), a(1));
+        let mut set = start(vec![old, first, last], 1).await;
+        let ids = audio(&set);
+        until("committing", 5, || {
+            ids.iter().all(|&id| committing(&set, id))
+        })
+        .await;
+
+        set.net.isolate(first, [old, last]);
+        set.restart(first).await;
+        sleep(Duration::from_secs(5)).await;
+        assert!(committing(&set, old), "the old majority plays on");
+        assert!(!set.replica(first).replica().ready);
+        assert!(set.audio(first).writes(0).0.is_empty(), "wrote alone");
+
+        set.crash(last).await;
+        let lost = set.clock(old).tai_ns();
+        let applied = set.replica(old).store().applied_index();
+        set.net.cut(old, last);
+        set.net.join(first, last);
+        set.restart(last).await;
+        let new: Vec<NodeId> = ids.iter().copied().filter(|&id| id != old).collect();
+        until("the new majority commits", 10, || {
+            new.iter().all(|&id| committing(&set, id))
+        })
+        .await;
+        sleep(Duration::from_secs(1)).await;
+
+        let end = |id| {
+            let writes = set.audio(id).writes(0).0;
+            writes.iter().map(|&(s, n)| s + n as u64).max().unwrap()
+        };
+        let begin = |id| set.audio(id).writes(0).0.iter().map(|w| w.0).min().unwrap();
+        let t = timing();
+        let window = index_at(lost + t.contact_window.as_nanos() as u64) + t.clock_guard;
+        assert!(end(old) <= window, "the old side wrote past its window");
+        for &id in &new {
+            assert!(begin(id) >= end(old), "{id} wrote beside the old side");
+        }
+        assert!(!committing(&set, old));
+        assert_eq!(set.replica(old).store().applied_index(), applied);
+    }
 }
 
 /// `replicas: 1` commits once ready, also after a restart, and is Ready.

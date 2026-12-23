@@ -13,6 +13,7 @@
 
 #![allow(dead_code)]
 
+use openraft::async_runtime::WatchReceiver as _;
 use samplez_replica::rollout::{Fixed, Versions};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -22,12 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use openraft::error::{InstallSnapshotError, RPCError, RaftError, RemoteError, Unreachable};
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
-use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
-};
+use openraft::error::{NetworkError, ReplicationClosed, Unreachable};
+use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::{BasicNode, ServerState};
 use samplez::blocks::{
     BlockStatus, Cause, Changes, Ctx, HEALTHY, Hold, Kind, PAGE, PageHash, Pages, Ranks, Sink,
@@ -42,6 +39,10 @@ use samplez_replica::entry::Body;
 use samplez_replica::entry::{NodeId, Origin, SessionKey};
 use samplez_replica::membership::{Slot, slot_of};
 use samplez_replica::peer::{LinkCounts, PeerClient, PeerReply, PeerRequest, PeerResponse};
+use samplez_replica::raft_types::{
+    AppendRequest, AppendResult, RpcError, Snapshot, SnapshotResponse, StreamingError, Vote,
+    VoteRequest, VoteResponse,
+};
 use samplez_replica::report::{ClockFlags, Own, Page, Report, Run, runs};
 use samplez_replica::resync::{CoreReply, Failed, Resynced, Source};
 use samplez_replica::state::ReplicaState;
@@ -1458,16 +1459,7 @@ impl Net {
         self.links().delivered
     }
 
-    #[allow(
-        clippy::result_large_err,
-        reason = "the error is the one openraft's network trait takes"
-    )]
-    async fn route<E: std::error::Error>(
-        &self,
-        from: NodeId,
-        to: NodeId,
-        raft_rpc: bool,
-    ) -> Result<RaftRpcs, RPCError<NodeId, BasicNode, E>> {
+    async fn route(&self, from: NodeId, to: NodeId, raft_rpc: bool) -> Result<RaftRpcs, RpcError> {
         let hung = self.links().hung.contains(&(from, to));
         if hung {
             std::future::pending::<()>().await;
@@ -1482,7 +1474,7 @@ impl Net {
             (raft, links.stalled.get(&to).copied())
         };
         let unreachable = || {
-            RPCError::Unreachable(Unreachable::new(&io::Error::other(format!(
+            RpcError::Unreachable(Unreachable::new(&io::Error::other(format!(
                 "{from} -> {to} down"
             ))))
         };
@@ -1572,7 +1564,7 @@ impl Peers {
             return Err(format!("{} -> {target} down", self.from));
         }
         self.net
-            .route::<io::Error>(self.from, target, false)
+            .route(self.from, target, false)
             .await
             .map_err(|e| e.to_string())?;
         let replica = {
@@ -1635,12 +1627,19 @@ impl RaftNetworkFactory<TypeConfig> for Factory {
     }
 }
 
-impl RaftNetwork<TypeConfig> for Link {
-    async fn append_entries(
-        &mut self,
-        rpc: AppendEntriesRequest<TypeConfig>,
-        _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
+/// `rpc` within its time, as the peer listener's pool ends it: openraft
+/// waits for an answer or an error past it.
+async fn within<T>(
+    option: &RPCOption,
+    rpc: impl Future<Output = Result<T, RpcError>>,
+) -> Result<T, RpcError> {
+    tokio::time::timeout(option.hard_ttl(), rpc)
+        .await
+        .unwrap_or_else(|e| Err(RpcError::Network(NetworkError::new(&e))))
+}
+
+impl Link {
+    async fn append(&self, rpc: AppendRequest) -> Result<AppendResult, RpcError> {
         let held = self.net.links().hold_uniform_from == Some(self.from)
             && rpc.entries.iter().any(|e| {
                 matches!(&e.payload,
@@ -1653,7 +1652,7 @@ impl RaftNetwork<TypeConfig> for Link {
                 .drop_heartbeats
                 .contains(&(self.from, self.to));
         if held || dropped {
-            return Err(RPCError::Unreachable(Unreachable::new(&io::Error::other(
+            return Err(RpcError::Unreachable(Unreachable::new(&io::Error::other(
                 "held",
             ))));
         }
@@ -1665,7 +1664,7 @@ impl RaftNetwork<TypeConfig> for Link {
         let reply = raft
             .append_entries(rpc)
             .await
-            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.to, e)));
+            .map_err(|e| RpcError::Network(NetworkError::new(&e)));
         if carries
             && self
                 .net
@@ -1677,30 +1676,50 @@ impl RaftNetwork<TypeConfig> for Link {
         }
         reply
     }
+}
 
-    async fn install_snapshot(
+impl RaftNetworkV2<TypeConfig> for Link {
+    type SnapshotData = Vec<u8>;
+
+    async fn append_entries(
         &mut self,
-        rpc: InstallSnapshotRequest<TypeConfig>,
-        _option: RPCOption,
-    ) -> Result<
-        InstallSnapshotResponse<NodeId>,
-        RPCError<NodeId, BasicNode, RaftError<NodeId, InstallSnapshotError>>,
-    > {
-        let raft = self.net.route(self.from, self.to, true).await?;
-        raft.install_snapshot(rpc)
-            .await
-            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.to, e)))
+        rpc: AppendRequest,
+        option: RPCOption,
+    ) -> Result<AppendResult, RpcError> {
+        within(&option, self.append(rpc)).await
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: Vote,
+        snapshot: Snapshot,
+        cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
+        option: RPCOption,
+    ) -> Result<SnapshotResponse, StreamingError> {
+        let send = within(&option, async {
+            let raft = self.net.route(self.from, self.to, true).await?;
+            raft.install_snapshot(vote, snapshot)
+                .await
+                .map_err(|e| RpcError::Network(NetworkError::new(&e)))
+        });
+        tokio::select! {
+            closed = cancel => Err(closed.into()),
+            sent = send => Ok(sent?),
+        }
     }
 
     async fn vote(
         &mut self,
-        rpc: VoteRequest<NodeId>,
-        _option: RPCOption,
-    ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
-        let raft = self.net.route(self.from, self.to, true).await?;
-        raft.vote(rpc)
-            .await
-            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.to, e)))
+        rpc: VoteRequest,
+        option: RPCOption,
+    ) -> Result<VoteResponse, RpcError> {
+        let vote = async {
+            let raft = self.net.route(self.from, self.to, true).await?;
+            raft.vote(rpc)
+                .await
+                .map_err(|e| RpcError::Network(NetworkError::new(&e)))
+        };
+        within(&option, vote).await
     }
 }
 
@@ -2122,6 +2141,24 @@ impl<P: Product> Set<P> {
         }
     }
 
+    /// Stops every replica and starts it on the files of `from/<id>`.
+    pub async fn restart_on(&mut self, from: &std::path::Path) {
+        let ids: Vec<NodeId> = self.ids().collect();
+        for &id in &ids {
+            self.crash(id).await;
+        }
+        for id in ids {
+            self.wipe(id);
+            let to = self.root.join(id.to_string());
+            std::fs::create_dir_all(&to).unwrap();
+            for file in std::fs::read_dir(from.join(id.to_string())).unwrap() {
+                let file = file.unwrap();
+                std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
+            }
+            self.restart(id).await;
+        }
+    }
+
     /// The leader every running replica agrees on, waiting for one.
     pub async fn leader(&self) -> NodeId {
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -2129,13 +2166,12 @@ impl<P: Product> Set<P> {
             let leaders: BTreeSet<Option<NodeId>> = self
                 .replicas
                 .values()
-                .map(|r| r.raft().metrics().borrow().current_leader)
+                .map(|r| r.raft().metrics().borrow_watched().current_leader)
                 .collect();
             if let [Some(leader)] = leaders.into_iter().collect::<Vec<_>>()[..]
-                && self
-                    .replicas
-                    .get(&leader)
-                    .is_some_and(|r| r.raft().metrics().borrow().state == ServerState::Leader)
+                && self.replicas.get(&leader).is_some_and(|r| {
+                    r.raft().metrics().borrow_watched().state == ServerState::Leader
+                })
             {
                 return leader;
             }
@@ -2267,7 +2303,7 @@ impl<P: Product> Set<P> {
             let snapshot = format!("{id}'s snapshot");
             until_wall(deadline, &snapshot, || {
                 raft.metrics()
-                    .borrow()
+                    .borrow_watched()
                     .snapshot
                     .is_some_and(|s| s.index >= index)
             })
@@ -2276,7 +2312,7 @@ impl<P: Product> Set<P> {
             let purged = format!("{id}'s purge");
             until_wall(deadline, &purged, || {
                 raft.metrics()
-                    .borrow()
+                    .borrow_watched()
                     .purged
                     .is_some_and(|p| p.index >= index)
             })

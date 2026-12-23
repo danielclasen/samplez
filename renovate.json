@@ -42,10 +42,9 @@
       "semanticCommitScope": "deps"
     },
     {
-      "description": "openraft defines the storage and network traits samplez-replica implements, the log, vote and RPC types it mirrors to store and send, and how leaders are elected, so a bump gets a PR of its own. Held below 0.10: a rolling upgrade runs both versions in one set and nothing keeps their raft RPCs apart, so 0.10 waits for tests of a mixed set.",
+      "description": "openraft defines the storage and network traits samplez-replica implements, the log, vote and RPC types it mirrors to store and send, and how leaders are elected, so a bump gets a PR of its own. A bump that changes what replicas exchange raises RAFT_VERSION and needs a full stop of the set.",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["openraft"],
-      "allowedVersions": "<0.10",
       "minimumReleaseAge": "14 days",
       "semanticCommitType": "fix",
       "semanticCommitScope": "deps"

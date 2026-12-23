@@ -2,6 +2,7 @@
 
 mod harness;
 
+use openraft::async_runtime::WatchReceiver as _;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -58,7 +59,10 @@ async fn a_restarted_replica_is_back_at_its_last_applied_revision_before_any_ele
         "applied up to the saved committed id"
     );
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(replica.raft().metrics().borrow().current_leader, None);
+    assert_eq!(
+        replica.raft().metrics().borrow_watched().current_leader,
+        None
+    );
     assert_eq!(replica.revision(), last);
     assert!(
         replica.replica().ready,
@@ -104,11 +108,14 @@ async fn an_empty_volume_is_ready_only_once_it_has_joined() {
         .replica(leader)
         .raft()
         .metrics()
-        .borrow()
+        .borrow_watched()
         .membership_config
         .clone();
     assert!(
-        membership.membership().learner_ids().any(|id| id == new),
+        membership
+            .membership()
+            .non_write_voter_ids()
+            .any(|id| id == new),
         "taken in as a learner"
     );
 }
@@ -240,18 +247,23 @@ async fn replicas_report_the_same_revision_after_the_same_log_and_a_snapshot_ins
     assert!(index > 5, "log index {index}");
     let raft = replica.raft().clone();
     raft.trigger().snapshot().await.expect("snapshot");
-    while raft.metrics().borrow().snapshot.map(|id| id.index) != Some(index) {
+    while raft.metrics().borrow_watched().snapshot.map(|id| id.index) != Some(index) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     raft.trigger().purge_log(index).await.expect("purge");
-    while raft.metrics().borrow().purged.map(|id| id.index) != Some(index) {
+    while raft.metrics().borrow_watched().purged.map(|id| id.index) != Some(index) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     set_.restart(behind).await;
     set_.applied(4).await;
     let installed = set_.replica(behind).clone();
     assert!(
-        installed.raft().metrics().borrow().snapshot.is_some(),
+        installed
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .is_some(),
         "the restarted replica installed a snapshot"
     );
     for r in [&replica, &installed] {
@@ -502,11 +514,11 @@ async fn tables_stay_identical_under_the_caps_and_after_a_snapshot_install() {
     let raft = set_.replica(leader).raft().clone();
     let index = set_.replica(leader).store().applied_index();
     raft.trigger().snapshot().await.expect("snapshot");
-    while raft.metrics().borrow().snapshot.map(|id| id.index) != Some(index) {
+    while raft.metrics().borrow_watched().snapshot.map(|id| id.index) != Some(index) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     raft.trigger().purge_log(index).await.expect("purge");
-    while raft.metrics().borrow().purged.map(|id| id.index) != Some(index) {
+    while raft.metrics().borrow_watched().purged.map(|id| id.index) != Some(index) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     set_.restart(behind).await;
@@ -515,7 +527,7 @@ async fn tables_stay_identical_under_the_caps_and_after_a_snapshot_install() {
         set_.replica(behind)
             .raft()
             .metrics()
-            .borrow()
+            .borrow_watched()
             .snapshot
             .is_some(),
         "the restarted replica installed a snapshot"
@@ -576,18 +588,23 @@ async fn a_resend_answers_as_its_first_copy_resolved_also_after_a_snapshot_insta
     let last = replica.store().applied_index();
     let raft = replica.raft().clone();
     raft.trigger().snapshot().await.expect("snapshot");
-    while raft.metrics().borrow().snapshot.map(|id| id.index) != Some(last) {
+    while raft.metrics().borrow_watched().snapshot.map(|id| id.index) != Some(last) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     raft.trigger().purge_log(last).await.expect("purge");
-    while raft.metrics().borrow().purged.map(|id| id.index) != Some(last) {
+    while raft.metrics().borrow_watched().purged.map(|id| id.index) != Some(last) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     set_.restart(behind).await;
     set_.applied(replica.revision()).await;
     let installed = set_.replica(behind);
     assert!(
-        installed.raft().metrics().borrow().snapshot.is_some(),
+        installed
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .is_some(),
         "the restarted replica installed a snapshot"
     );
     for id in ["7", "8"] {
@@ -624,7 +641,8 @@ async fn a_deposed_leader_confirms_no_read_index() {
     let others: Vec<_> = set_.ids().filter(|&id| id != old).collect();
     let new = loop {
         if let Some(l) = others.iter().copied().find(|&id| {
-            set_.replica(id).raft().metrics().borrow().state == openraft::ServerState::Leader
+            set_.replica(id).raft().metrics().borrow_watched().state
+                == openraft::ServerState::Leader
         }) {
             break l;
         }
@@ -632,7 +650,8 @@ async fn a_deposed_leader_confirms_no_read_index() {
     };
     let second = set(&**set_.replica(new), "s", "2", "gain=2@2").await;
     assert_eq!(second, first + 1);
-    let still = set_.replica(old).raft().metrics().borrow().state == openraft::ServerState::Leader;
+    let still =
+        set_.replica(old).raft().metrics().borrow_watched().state == openraft::ServerState::Leader;
     let read = set_.replica(old).read_index().await;
     assert!(
         !matches!(read, ReadIndex::Confirmed(r) if r < second),
@@ -675,7 +694,9 @@ async fn a_new_leader_finishes_an_inherited_joint_configuration() {
     };
     let mut set_ = Set::start(options).await;
     let old = set_.leader().await;
-    let rest: BTreeSet<u64> = set_.ids().filter(|&id| id != old).collect();
+    // One voter: openraft goes through a joint configuration only when a
+    // majority of the old voters can miss every one of the new.
+    let rest: BTreeSet<u64> = set_.ids().filter(|&id| id != old).take(1).collect();
     // The second step never leaves the old leader.
     set_.net.hold_uniform_from(old);
     let change = tokio::spawn({
@@ -688,7 +709,7 @@ async fn a_new_leader_finishes_an_inherited_joint_configuration() {
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     while !rest.iter().all(|&id| {
-        let metrics = set_.replica(id).raft().metrics().borrow().clone();
+        let metrics = set_.replica(id).raft().metrics().borrow_watched().clone();
         metrics
             .membership_config
             .membership()
@@ -707,7 +728,7 @@ async fn a_new_leader_finishes_an_inherited_joint_configuration() {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let finished = rest.iter().all(|&id| {
-            let metrics = set_.replica(id).raft().metrics().borrow().clone();
+            let metrics = set_.replica(id).raft().metrics().borrow_watched().clone();
             let membership = metrics.membership_config.membership();
             membership.get_joint_config().len() == 1
                 && membership.voter_ids().collect::<BTreeSet<_>>() == rest
@@ -770,7 +791,7 @@ async fn a_partitioned_follower_whose_checks_all_run_late() {
     assert!(
         !replica.replica().commitable,
         "a cut-off follower stays commitable for 10 s while its checks run late: {:?} {:?}",
-        replica.raft().metrics().borrow().state,
+        replica.raft().metrics().borrow_watched().state,
         replica.status()
     );
 }
@@ -803,7 +824,7 @@ async fn a_leader_cut_off_from_a_set_of_three_is_not_commitable() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     let replica = set_.replica(leader);
     assert_eq!(
-        replica.raft().metrics().borrow().state,
+        replica.raft().metrics().borrow_watched().state,
         openraft::ServerState::Leader,
         "still leader by its own metrics"
     );
@@ -821,7 +842,13 @@ async fn term_after_a_silence(timing: RaftTiming, silence: Duration) -> (u64, u6
     })
     .await;
     let leader = set.leader().await;
-    let term = |set: &Set| set.replica(leader).raft().metrics().borrow().current_term;
+    let term = |set: &Set| {
+        set.replica(leader)
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .current_term
+    };
     let before = term(&set);
     set.net.hang(leader, set.ids());
     tokio::time::sleep(silence).await;
@@ -870,4 +897,48 @@ async fn a_stall_shorter_than_the_election_timeout_calls_no_election() {
             "{timing:?} elects on {silence:?} of silence"
         );
     }
+}
+
+/// The volumes three replicas of the last release on openraft 0.9, raft
+/// version 1, left behind: a snapshot, the log purged up to it, and
+/// entries after it, in term 3 under replica 0. Raft version 2 starts on
+/// them with state, membership and vote intact, and goes on.
+///
+/// Written by a test in this file at v0.30.0, on openraft 0.9.26, with no
+/// snapshot policy and no log kept in snapshots: three rounds of three
+/// `gain` commands on the leader, a snapshot and purge on every replica
+/// after the second, the leader crashed and restarted after the first
+/// two. The files are the replicas' volumes after a crash of all three.
+#[tokio::test(start_paused = true)]
+async fn a_set_goes_on_from_the_volumes_of_raft_version_1() {
+    let mut set_ = Set::start(Options::default()).await;
+    let from = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/raft-v1");
+    set_.restart_on(std::path::Path::new(from)).await;
+    for id in set_.ids() {
+        let replica = set_.replica(id);
+        assert_eq!(replica.revision(), 9, "replica {id}");
+        // openraft publishes what it loaded once its core runs.
+        assert!(replica.raft().is_initialized().await.expect("runs"));
+        assert_eq!(replica.snapshot().await.text, r#"{"gain":["9",9]}"#);
+        let metrics = replica.raft().metrics().borrow_watched().clone();
+        assert!(metrics.current_term >= 3, "the vote was kept: {metrics:?}");
+        let voters: Vec<_> = metrics.membership_config.membership().voter_ids().collect();
+        assert_eq!(voters, [0, 1, 2], "replica {id}");
+        assert_eq!(metrics.snapshot.map(|id| id.index), Some(9));
+    }
+    let leader = set_.leader().await;
+    let term = set_
+        .replica(leader)
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .current_term;
+    assert!(term > 3, "term {term}");
+    set_.commitable(leader).await;
+    // A resend of a command applied before the stop is still known.
+    let resent = ack(&**set_.replica(leader), "s", "9", "gain=9@9").await;
+    assert_eq!(resent.resolution, Resolution::Duplicate);
+    let next = set(&**set_.replica(leader), "s", "10", "gain=10@10").await;
+    assert_eq!(next, 10);
+    set_.applied(next).await;
 }

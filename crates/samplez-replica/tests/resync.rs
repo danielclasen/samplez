@@ -6,6 +6,7 @@
 
 mod harness;
 
+use openraft::async_runtime::WatchReceiver as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -724,9 +725,9 @@ async fn a_forced_install_holds_through_a_leader_change() {
         // Votes are refused while the leader's lease runs: called again
         // until one election is won.
         let deadline = std::time::Instant::now() + Duration::from_mins(1);
-        while raft.metrics().borrow().state != openraft::ServerState::Leader {
+        while raft.metrics().borrow_watched().state != openraft::ServerState::Leader {
             assert!(std::time::Instant::now() < deadline, "{other} leads");
-            let _ = raft.trigger().elect().await;
+            let _ = raft.trigger().elect(false).await;
             sleep(Duration::from_millis(500)).await;
         }
     })
@@ -849,7 +850,7 @@ async fn quiet_restart(leader: bool, rebuilt: bool) {
         raft.trigger().snapshot().await.expect("snapshot");
         harness::until_wall(deadline, "a snapshot past the record", || {
             raft.metrics()
-                .borrow()
+                .borrow_watched()
                 .snapshot
                 .is_some_and(|s| s.index >= index)
         })

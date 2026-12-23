@@ -4,14 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use openraft::{
-    BasicNode, CommittedLeaderId, EntryPayload, LogId, Membership, StoredMembership, Vote,
-};
+use openraft::EntryPayload;
 use serde::{Deserialize, Serialize};
 
-use crate::TypeConfig;
 use crate::dedup::Saved;
 use crate::entry::{Baseline, Body, Disruption, NodeId, Request, SessionKey};
+use crate::raft_types::{CommittedLeaderId, Entry, LogId, Membership, StoredMembership, Vote};
 
 /// The replicated state beside the log: everything a replica that
 /// installs a snapshot needs to apply the entries after it alike.
@@ -159,8 +157,8 @@ pub struct StoredLogId {
     pub index: u64,
 }
 
-impl From<&LogId<NodeId>> for StoredLogId {
-    fn from(id: &LogId<NodeId>) -> StoredLogId {
+impl From<&LogId> for StoredLogId {
+    fn from(id: &LogId) -> StoredLogId {
         StoredLogId {
             term: id.leader_id.term,
             node: id.leader_id.node_id,
@@ -169,9 +167,15 @@ impl From<&LogId<NodeId>> for StoredLogId {
     }
 }
 
-impl From<StoredLogId> for LogId<NodeId> {
-    fn from(id: StoredLogId) -> LogId<NodeId> {
-        LogId::new(CommittedLeaderId::new(id.term, id.node), id.index)
+impl From<StoredLogId> for LogId {
+    fn from(id: StoredLogId) -> LogId {
+        LogId::new(
+            CommittedLeaderId {
+                term: id.term,
+                node_id: id.node,
+            },
+            id.index,
+        )
     }
 }
 
@@ -182,8 +186,8 @@ pub struct StoredVote {
     pub committed: bool,
 }
 
-impl From<&Vote<NodeId>> for StoredVote {
-    fn from(vote: &Vote<NodeId>) -> StoredVote {
+impl From<&Vote> for StoredVote {
+    fn from(vote: &Vote) -> StoredVote {
         StoredVote {
             term: vote.leader_id.term,
             node: vote.leader_id.node_id,
@@ -192,8 +196,8 @@ impl From<&Vote<NodeId>> for StoredVote {
     }
 }
 
-impl From<StoredVote> for Vote<NodeId> {
-    fn from(vote: StoredVote) -> Vote<NodeId> {
+impl From<StoredVote> for Vote {
+    fn from(vote: StoredVote) -> Vote {
         if vote.committed {
             Vote::new_committed(vote.term, vote.node)
         } else {
@@ -209,8 +213,8 @@ pub struct StoredMembershipConfig {
     pub nodes: BTreeMap<NodeId, String>,
 }
 
-impl From<&Membership<NodeId, BasicNode>> for StoredMembershipConfig {
-    fn from(membership: &Membership<NodeId, BasicNode>) -> StoredMembershipConfig {
+impl From<&Membership> for StoredMembershipConfig {
+    fn from(membership: &Membership) -> StoredMembershipConfig {
         StoredMembershipConfig {
             log_id: None,
             configs: membership.get_joint_config().clone(),
@@ -223,23 +227,26 @@ impl From<&Membership<NodeId, BasicNode>> for StoredMembershipConfig {
 }
 
 impl StoredMembershipConfig {
-    pub fn of(stored: &StoredMembership<NodeId, BasicNode>) -> StoredMembershipConfig {
+    pub fn of(stored: &StoredMembership) -> StoredMembershipConfig {
         StoredMembershipConfig {
             log_id: stored.log_id().as_ref().map(StoredLogId::from),
             ..StoredMembershipConfig::from(stored.membership())
         }
     }
 
-    pub fn membership(&self) -> Membership<NodeId, BasicNode> {
-        let nodes: BTreeMap<NodeId, BasicNode> = self
+    pub fn membership(&self) -> Membership {
+        let mut nodes: BTreeMap<NodeId, openraft::BasicNode> = self
             .nodes
             .iter()
-            .map(|(id, addr)| (*id, BasicNode::new(addr)))
+            .map(|(id, addr)| (*id, openraft::BasicNode::new(addr)))
             .collect();
-        Membership::new(self.configs.clone(), nodes)
+        for id in self.configs.iter().flatten() {
+            nodes.entry(*id).or_default();
+        }
+        Membership::new(self.configs.clone(), nodes).expect("every voter has a node")
     }
 
-    pub fn stored(&self) -> StoredMembership<NodeId, BasicNode> {
+    pub fn stored(&self) -> StoredMembership {
         StoredMembership::new(self.log_id.map(LogId::from), self.membership())
     }
 }
@@ -257,8 +264,8 @@ pub struct StoredEntry {
     pub payload: StoredPayload,
 }
 
-impl From<&openraft::Entry<TypeConfig>> for StoredEntry {
-    fn from(entry: &openraft::Entry<TypeConfig>) -> StoredEntry {
+impl From<&Entry> for StoredEntry {
+    fn from(entry: &Entry) -> StoredEntry {
         StoredEntry {
             log_id: StoredLogId::from(&entry.log_id),
             payload: match &entry.payload {
@@ -272,9 +279,9 @@ impl From<&openraft::Entry<TypeConfig>> for StoredEntry {
     }
 }
 
-impl From<&StoredEntry> for openraft::Entry<TypeConfig> {
-    fn from(entry: &StoredEntry) -> openraft::Entry<TypeConfig> {
-        openraft::Entry {
+impl From<&StoredEntry> for Entry {
+    fn from(entry: &StoredEntry) -> Entry {
+        Entry {
             log_id: entry.log_id.into(),
             payload: match &entry.payload {
                 StoredPayload::Blank => EntryPayload::Blank,

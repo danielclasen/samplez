@@ -3,6 +3,7 @@
 
 mod harness;
 
+use openraft::async_runtime::WatchReceiver as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use harness::{Paths, RATE, owner, raft_config};
 use openraft::ServerState;
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use samplez_replica::bootstrap::{Bootstrap, Volume};
+use samplez_replica::contact::Timing;
 use samplez_replica::dedup::Limits;
 use samplez_replica::entry::NodeId;
 use samplez_replica::membership::slot_of;
@@ -202,11 +204,10 @@ impl Set {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             for (&id, node) in &self.nodes {
-                if node.replica.raft().metrics().borrow().state == ServerState::Leader
-                    && self
-                        .nodes
-                        .values()
-                        .all(|n| n.replica.raft().metrics().borrow().current_leader == Some(id))
+                if node.replica.raft().metrics().borrow_watched().state == ServerState::Leader
+                    && self.nodes.values().all(|n| {
+                        n.replica.raft().metrics().borrow_watched().current_leader == Some(id)
+                    })
                 {
                     return id;
                 }
@@ -352,13 +353,13 @@ async fn a_snapshot_is_installed_over_the_peer_listener() {
     let raft = set.replica(leader).raft().clone();
     let upto = raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .map_or(0, |id| id.index);
     raft.trigger().snapshot().await.unwrap();
     while raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .snapshot
         .is_none_or(|id| id.index < upto)
     {
@@ -367,7 +368,7 @@ async fn a_snapshot_is_installed_over_the_peer_listener() {
     raft.trigger().purge_log(upto).await.unwrap();
     while raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .purged
         .is_none_or(|id| id.index < upto)
     {
@@ -383,7 +384,13 @@ async fn a_snapshot_is_installed_over_the_peer_listener() {
     let installed = set.replica(follower);
     // The store applies the snapshot before openraft's metrics show it.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while installed.raft().metrics().borrow().snapshot.is_none() {
+    while installed
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .snapshot
+        .is_none()
+    {
         assert!(Instant::now() < deadline, "no snapshot installed");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -511,7 +518,10 @@ impl FakePeer {
                 serde_json::to_vec(&Ok::<_, Refused>(PeerResponse::Reported)).unwrap()
             }
         };
-        let router = axum::Router::new().route("/peer/{to}", axum::routing::post(reply));
+        let router = axum::Router::new().route(
+            &format!("/v{}/peer/{{to}}", samplez_replica::net::RAFT_VERSION),
+            axum::routing::post(reply),
+        );
         let accepted = Arc::new(AtomicUsize::new(0));
         let counted = accepted.clone();
         tokio::spawn(async move {
@@ -678,4 +688,101 @@ async fn the_exposition_carries_report_timeouts_and_dials_per_peer() {
     assert!(cpu("decisions") > 0.0, "the leader decides");
     assert!(cpu("decode") > 0.0);
     assert!(cpu("receive") > 0.0);
+}
+
+/// Serves `tcp` as a binary of raft version 1 does: it takes requests on
+/// its own paths, counted in `taken`, granting every vote, and has no
+/// other.
+fn serve_version_1(tcp: TcpListener, tls: &Tls, taken: Arc<AtomicUsize>) -> JoinHandle<()> {
+    use axum::routing::post;
+    let raft_taken = taken.clone();
+    let router = axum::Router::new()
+        .route(
+            "/raft/{to}/{rpc}",
+            post(move |body: Bytes| {
+                raft_taken.fetch_add(1, SeqCst);
+                let asked: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let reply =
+                    serde_json::json!({"vote": asked["vote"], "granted": true, "last": null});
+                async move { serde_json::json!({"Ok": reply}).to_string() }
+            }),
+        )
+        .route(
+            "/peer/{to}",
+            post(move || {
+                taken.fetch_add(1, SeqCst);
+                async {
+                    serde_json::to_vec(&Ok::<_, Refused>(PeerResponse::Member(false))).unwrap()
+                }
+            }),
+        );
+    let tls = PeerTls::new(tls, &Metrics::default()).unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(tls.bind(tcp).unwrap(), router).await;
+    })
+}
+
+/// A replica started among peers of raft version 1 has them take none of
+/// its requests, votes included, so it never leads, never reads ready and
+/// orders nothing; its status and its metric name why. Once they run its
+/// version the set goes on.
+#[tokio::test]
+async fn a_replica_among_peers_of_raft_version_1_stays_out_and_says_why() {
+    let mut set = Set::start().await;
+    set.replica(1)
+        .submit(&owner("s"), "1", Bytes::from("gain=1@1"))
+        .await
+        .expect("committed");
+    for id in 1..=3 {
+        set.crash(id).await;
+    }
+    let taken = Arc::new(AtomicUsize::new(0));
+    let old: Vec<_> = [2, 3]
+        .map(|id| {
+            let tcp = TcpListener::from_std(set.listeners[&id].try_clone().unwrap()).unwrap();
+            serve_version_1(tcp, &set.tls[&id], taken.clone())
+        })
+        .into();
+    set.restart(1).await;
+    let replica = set.replica(1).clone();
+    let clock = Arc::new(harness::Clock::new(Instant::now()));
+    let timing = Timing::defaults(harness::BLOCK);
+    let audio = harness::FakeAudio::new(clock.clone(), timing, 0, false);
+    replica
+        .contact(timing, Arc::new(harness::Tai(clock)), Some(Arc::new(audio)))
+        .expect("contact starts");
+    let refused = |replica: &Replica<Paths>| {
+        (replica.replica_metrics().iter())
+            .find(|m| m.name == "samplez_replica_raft_version_refused")
+            .map(|m| m.value)
+    };
+    let started = Instant::now();
+    let mut both = None;
+    // Past a second election timeout after both refused it.
+    while both.is_none_or(|at: Instant| at.elapsed() < Duration::from_secs(4)) {
+        assert!(started.elapsed() < Duration::from_secs(30), "not refused");
+        assert!(!replica.replica().ready, "ready among them");
+        assert!(replica.raft().metrics().borrow_watched().state != ServerState::Leader);
+        if both.is_none() && refused(&replica) == Some(2.0) {
+            both = Some(Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = replica.status().expect("a status");
+    assert!(status.contains("another raft version"), "{status}");
+    assert!(status.contains(&set.addrs[&2]), "{status}");
+    assert_eq!(taken.load(SeqCst), 0, "requests they took");
+    for server in old {
+        server.abort();
+        let _ = server.await;
+    }
+    set.restart(2).await;
+    set.restart(3).await;
+    set.leader().await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !replica.quorum().await || refused(&replica) != Some(0.0) {
+        assert!(Instant::now() < deadline, "{:?}", replica.status());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(replica.revision(), 1);
 }

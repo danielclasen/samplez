@@ -161,6 +161,15 @@ of the compatibility key (`rollout::key`, `docs/ARCHITECTURE.md`
   change to how page hashes or fingerprints are computed bumps
   `PROTOCOL` and replaces it in the same change. The `samplez` crate
   cannot see `PROTOCOL`, so that pairing is a review step.
+- `samplez_replica::net::RAFT_VERSION`: what replicas exchange over the
+  peer listener when a replica of the previous release must not take part
+  in it: openraft's RPCs, their wires, or how openraft elects and commits.
+  It is no part of the key: replicas of two raft versions refuse each
+  other, so raising it is a breaking change that takes a full stop of the
+  set (`docs/REPLICAS.md`, "Changing the raft version"). It is 2:
+  openraft 0.10. A change that keeps old and new peers working together
+  does not raise it. A volume written by the previous raft version must
+  still open, and the other way round, or the document says it does not.
 
 A version bump a change needs belongs to that change: add a new row to
 `GOLDEN` or `CORES`, never edit one. Ask before changing the rules.

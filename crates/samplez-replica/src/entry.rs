@@ -329,6 +329,13 @@ pub struct Request {
     pub body: Body,
 }
 
+/// What openraft logs of an entry.
+impl std::fmt::Display for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "an entry stamped {}", self.stamp)
+    }
+}
+
 impl Request {
     /// The index the entry takes effect at in the engine: an engine
     /// body's, or the earliest of its commands' once stamped; none for an

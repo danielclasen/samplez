@@ -7,6 +7,8 @@
 //! touch ownership. An expiry applied after a later renewal of its session
 //! is a no-op.
 
+use futures_util::FutureExt as _;
+use openraft::async_runtime::WatchReceiver as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,7 +55,7 @@ pub(crate) async fn expire<P: Product>(
     queue: UnboundedSender<Queued>,
     estimate: Estimate,
 ) {
-    let metrics = shared.raft.metrics();
+    let mut metrics = shared.raft.metrics();
     let mut tick = tokio::time::interval(CHECK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // Expiries appended and not yet applied: the renewal each was decided
@@ -61,7 +63,7 @@ pub(crate) async fn expire<P: Product>(
     let mut sent: BTreeMap<SessionKey, (u64, Instant)> = BTreeMap::new();
     loop {
         tick.tick().await;
-        if metrics.has_changed().is_err() {
+        if matches!(metrics.changed().now_or_never(), Some(Err(_))) {
             return;
         }
         if !shared.leads() {

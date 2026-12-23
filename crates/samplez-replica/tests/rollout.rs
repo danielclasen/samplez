@@ -8,6 +8,7 @@
 
 mod harness;
 
+use openraft::async_runtime::WatchReceiver as _;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -810,15 +811,15 @@ async fn a_downgraded_pod_never_takes_over_while_a_newer_one_is_live() {
 async fn lead(set: &Set, id: NodeId) {
     let raft = set.replica(id).raft().clone();
     let deadline = Instant::now() + Duration::from_secs(30);
-    while raft.metrics().borrow().state != openraft::ServerState::Leader {
-        let m = raft.metrics().borrow().clone();
+    while raft.metrics().borrow_watched().state != openraft::ServerState::Leader {
+        let m = raft.metrics().borrow_watched().clone();
         assert!(
             Instant::now() < deadline,
             "{id} leads within 30 s: the leader is {:?} in term {}",
             m.current_leader,
             m.current_term
         );
-        let _ = raft.trigger().elect().await;
+        let _ = raft.trigger().elect(false).await;
         sleep(Duration::from_millis(500)).await;
     }
 }
@@ -1195,7 +1196,8 @@ async fn a_ready_replica_without_a_leader_answers_within_the_write_timeout() {
         set.crash(n).await;
         until("another leader", 10, || {
             [a(1), a(2)].iter().any(|&o| {
-                set.replica(o).raft().metrics().borrow().state == openraft::ServerState::Leader
+                set.replica(o).raft().metrics().borrow_watched().state
+                    == openraft::ServerState::Leader
             })
         })
         .await;

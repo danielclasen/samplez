@@ -3,6 +3,7 @@
 
 mod harness;
 
+use openraft::async_runtime::WatchReceiver as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -661,7 +662,8 @@ async fn change_leader(set: &Set<Desk>) {
     set.net.isolate(old, set.ids());
     while !set.ids().any(|id| {
         id != old
-            && set.replica(id).raft().metrics().borrow().state == openraft::ServerState::Leader
+            && set.replica(id).raft().metrics().borrow_watched().state
+                == openraft::ServerState::Leader
     }) {
         assert!(Instant::now() < deadline, "a new leader within 5 s");
         sleep(Duration::from_millis(10)).await;
