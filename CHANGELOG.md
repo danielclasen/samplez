@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.31.0](https://github.com/danielclasen/samplez/compare/v0.30.0...v0.31.0) (2026-12-23)
+
+
+### ⚠ BREAKING CHANGES
+
+* **replica:** replicas on this release and on earlier ones refuse each other, so stop the whole set, change the version and start it again, for a rollback too; a rolling update of two audio replicas and a witness stops the output once two of the three have changed, until the new ones elect a leader.
+
+### Features
+
+* **replica:** move to openraft 0.10 behind a raft version ([#230](https://github.com/danielclasen/samplez/issues/230)) ([a7cade6](https://github.com/danielclasen/samplez/commit/a7cade6e9e7079c390efc747a40a7e8d6bb9e54e))
+
+
+### Bug Fixes
+
+* **deps:** update url to 2.5.9 ([#231](https://github.com/danielclasen/samplez/issues/231)) ([704c408](https://github.com/danielclasen/samplez/commit/704c408003781ceab7b146df9cfd141042c1a6db))
+
 ## [0.30.0](https://github.com/danielclasen/samplez/compare/v0.29.0...v0.30.0) (2026-12-22)
 
 
