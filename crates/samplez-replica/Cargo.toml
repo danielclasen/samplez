@@ -14,7 +14,7 @@ base64 = "=0.23.1"
 futures-util = { version = "=0.3.34", default-features = false, features = ["alloc"] }
 http-body-util = "=0.1.5"
 hyper = { version = "=1.13.1", features = ["client", "http1"] }
-hyper-util = { version = "=0.1.21", features = ["tokio"] }
+hyper-util = { version = "=0.1.22", features = ["tokio"] }
 libc = "=0.2.191"
 openraft = { version = "=0.10.2", default-features = false, features = ["tokio-rt", "type-alias"] }
 rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
