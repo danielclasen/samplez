@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.31.1](https://github.com/danielclasen/samplez/compare/v0.31.0...v0.31.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **deps:** update rust crate hyper-util to v0.1.22 ([#236](https://github.com/danielclasen/samplez/issues/236)) ([03da77d](https://github.com/danielclasen/samplez/commit/03da77d4cee020b73ff14e2bd96b6bfb3688c698))
+* **replica:** keep gains and answers on slow log disks ([#234](https://github.com/danielclasen/samplez/issues/234)) ([a277e36](https://github.com/danielclasen/samplez/commit/a277e367d1022b66d6b0dae675cdf92328cc4bda))
+* **replica:** keep the baseline as an output is enabled ([#238](https://github.com/danielclasen/samplez/issues/238)) ([3424977](https://github.com/danielclasen/samplez/commit/3424977309e83e2a081c1f3db5673b83cfedced4))
+
 ## [0.31.0](https://github.com/danielclasen/samplez/compare/v0.30.0...v0.31.0) (2026-12-23)
 
 
