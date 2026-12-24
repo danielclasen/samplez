@@ -414,6 +414,9 @@ pub trait LogView: Send + Sync + 'static {
     fn restamps(&self, _index: u64) -> u32 {
         0
     }
+    /// Calls `f` with the log index, term and `at_index` of every applied
+    /// entry that derived engine entries and can still be decided.
+    fn derived(&self, _f: &mut dyn FnMut(u64, u64, u64)) {}
     /// The generation applied decidable entries need
     /// ([`crate::state_machine::StateMachine::pending_generation`]).
     fn pending_generation(&self) -> Option<u64> {
@@ -492,6 +495,15 @@ impl<P: Product> LogView for Store<P> {
     fn restamps(&self, index: u64) -> u32 {
         Store::restamps(self, index)
     }
+    fn derived(&self, f: &mut dyn FnMut(u64, u64, u64)) {
+        self.read_state(|_, sm| {
+            for index in sm.derived.keys() {
+                if let Some(&(term, at)) = sm.terms.get(index) {
+                    f(*index, term, at);
+                }
+            }
+        });
+    }
     fn pending_generation(&self) -> Option<u64> {
         self.read_state(|_, sm| sm.pending_generation())
     }
@@ -513,6 +525,22 @@ impl<P: Product> LogView for Store<P> {
     fn disrupting(&self) -> Option<NodeId> {
         self.read_state(|_, sm| sm.slot.as_ref().map(|d| d.node))
     }
+}
+
+/// What the leader orders or waits for before an entry
+/// ([`Contact::overdue`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Overdue {
+    /// An entry stamped long before it is not applied yet.
+    Unapplied,
+    /// The entry at `revision` of `term` derived engine entries, is late
+    /// and has to be restamped first, by an entry stamped no later than
+    /// `keep`, past which the next such entry would be forgotten.
+    Late {
+        revision: u64,
+        term: u64,
+        keep: Option<u64>,
+    },
 }
 
 /// The lead before any slack was reported: 30 ms.
@@ -585,6 +613,12 @@ struct Direct {
 #[derive(Debug, Default)]
 struct Peer {
     last: Option<Direct>,
+    /// The highest index up to which no slack of it is waited for: of an
+    /// entry it reported the slack of, or knew committed a report before,
+    /// applied or not.
+    answered: u64,
+    /// The highest index its log holds synced, while this replica leads.
+    matched: u64,
     /// The voters its latest report said it took no report from within
     /// w, or holds silent: their records are relayed to it untrimmed.
     stale: BTreeSet<NodeId>,
@@ -947,7 +981,14 @@ impl State {
 /// election's, not the replica's. Entries of the current term count, one
 /// stamped before the term began included, and so do entries the log no
 /// longer holds.
-fn add_slack(st: &mut State, log: &dyn LogView, from: NodeId, slack: &Slack, current: u64) {
+fn add_slack(
+    st: &mut State,
+    log: &dyn LogView,
+    me: NodeId,
+    from: NodeId,
+    slack: &Slack,
+    current: u64,
+) {
     if log
         .term_at(slack.index)
         .is_some_and(|term| term < st.office_term)
@@ -956,6 +997,9 @@ fn add_slack(st: &mut State, log: &dyn LogView, from: NodeId, slack: &Slack, cur
     }
     if let Some(&lead) = st.leads.get(&slack.index) {
         st.lead.needs(lead, slack.samples);
+        if from == me || log.baseline().is_some_and(|b| b.replica == from) {
+            st.lead.commit_needs(lead, slack.samples);
+        }
     }
     let capped = st.lead.capped;
     if st.lead.add(slack.samples, slack.stamp, current) {
@@ -1520,6 +1564,9 @@ impl Contact {
         if !as_before {
             own.pages = Vec::new();
         }
+        let before = (peer.last.as_ref()).and_then(|d| Some(d.committed?.index));
+        let slack = report.slack.iter().map(|s| s.index).max();
+        peer.answered = peer.answered.max(before.max(slack).unwrap_or(0));
         peer.last = Some(Direct {
             seq: report.seq,
             received_tai: tai,
@@ -1563,7 +1610,7 @@ impl Contact {
         if self.counted(st, now).contains(&report.from) {
             let current = self.current_stamp(st, now);
             for slack in &report.slack {
-                add_slack(st, self.log.as_ref(), report.from, slack, current);
+                add_slack(st, self.log.as_ref(), self.id, report.from, slack, current);
             }
         }
         // Commit knowledge: a committed id this log holds, or a listed
@@ -2212,8 +2259,8 @@ impl Contact {
     }
 
     /// The entry behind the restamps ending at `index`, with its own log
-    /// index; at most [`crate::decide::RESTAMPS_MAX`] lie behind one, and
-    /// a missing one ends the walk.
+    /// index; at most [`crate::decide::RESTAMPS_MAX`] lie behind an engine
+    /// body, and a missing one ends the walk.
     fn original(&self, mut index: u64) -> Option<(u64, Request)> {
         for _ in 0..=crate::decide::RESTAMPS_MAX {
             let named = self.log.request(index)?;
@@ -2240,6 +2287,84 @@ impl Contact {
         first
     }
 
+    /// Whether the log holds a decision on (`index`, `term`).
+    pub(crate) fn decided(&self, index: u64, term: u64) -> bool {
+        self.first_decision(index, term).is_some()
+    }
+
+    /// What a command set is late again and again, longer than any lead
+    /// covers ([`crate::decide::Decider::behind`]): what commands set
+    /// reaches no engine for now.
+    pub(crate) fn behind(&self) -> bool {
+        self.lock().decider.behind(Instant::now())
+    }
+
+    /// Whether the entry at `index`, through the restamps behind it, is an
+    /// engine body, read from the state, which holds it past the log.
+    fn engine_body(&self, index: u64) -> bool {
+        let mut held = false;
+        self.log.pending(&mut |i, _| held |= i == index);
+        held
+    }
+
+    /// What an entry stamped `stamp` has to wait for, or none. Applied,
+    /// it makes every replica forget what derived more than
+    /// [`PASSED`](crate::state_machine::PASSED) before it, and a decision
+    /// on a forgotten entry derives nothing: what a command set would
+    /// reach no engine, unless restamped before.
+    pub(crate) fn overdue(&self, stamp: u64) -> Option<Overdue> {
+        use crate::state_machine::PASSED;
+        let st = self.lock();
+        let applied = self.log.applied();
+        let mut tail = false;
+        self.log.entries_after(applied, &mut |_, r| {
+            tail |= r.stamp.saturating_add(PASSED / 2) < stamp;
+        });
+        if tail {
+            return Some(Overdue::Unapplied);
+        }
+        let baseline = self.log.baseline().map(|b| b.replica);
+        let copies = self.copies(&st, Instant::now());
+        let base = copies.iter().find(|(id, _, _)| Some(*id) == baseline);
+        let mut old = Vec::new();
+        self.log.derived(&mut |index, term, at| {
+            if at.saturating_add(PASSED) < stamp {
+                old.push((at, index, term));
+            }
+        });
+        old.retain(|&(_, index, term)| {
+            if self.decided(index, term) {
+                return false;
+            }
+            let lists = |own: &Own| {
+                (own.unresolved.iter()).any(|l| l.id.index == index && l.id.term == term)
+            };
+            // The baseline's word counts once it knew the entry committed.
+            let stands = base.is_some_and(|(id, _, own)| {
+                let knew = *id == self.id && st.handed >= index
+                    || (st.peers.get(id).and_then(|p| p.last.as_ref()))
+                        .and_then(|d| d.committed)
+                        .is_some_and(|c| c.index >= index);
+                knew && !lists(own)
+            });
+            let held = index > st.handed
+                || (st
+                    .given
+                    .range((index, term, 0)..=(index, term, u64::MAX))
+                    .next())
+                .is_some()
+                || base.is_some_and(|(_, _, own)| lists(own));
+            held && !stands
+        });
+        old.sort_unstable();
+        let &(_, revision, term) = old.first()?;
+        Some(Overdue::Late {
+            revision,
+            term,
+            keep: old.get(1).map(|&(at, _, _)| at + PASSED),
+        })
+    }
+
     /// Whether an entry committed after the one restamped up to `index`,
     /// up to `committed`, sets every engine target it sets: then a
     /// restamp would undo that entry. Only an engine body can be: a
@@ -2247,7 +2372,7 @@ impl Contact {
     /// which holds every later entry before it.
     fn superseded(&self, index: u64, committed: u64) -> bool {
         let Some((from, original)) = self.original(index) else {
-            return true;
+            return self.engine_body(index);
         };
         let mut superseded = false;
         self.log.entries_after(from, &mut |id, request| {
@@ -2657,7 +2782,7 @@ impl Contact {
             .collect();
         for s in handed {
             if counted {
-                add_slack(st, self.log.as_ref(), self.id, &s, current);
+                add_slack(st, self.log.as_ref(), self.id, self.id, &s, current);
             }
             if st.slack.len() < MAX_LISTED {
                 st.slack.push(s);
@@ -3322,6 +3447,16 @@ impl Contact {
         out
     }
 
+    /// How far each follower's log is synced, as this leader knows.
+    fn matched(&self, followers: &[(NodeId, u64)]) {
+        let mut st = self.lock();
+        for (id, at) in followers {
+            if let Some(peer) = st.peers.get_mut(id) {
+                peer.matched = *at;
+            }
+        }
+    }
+
     fn decisions_held(&self, term: u64) -> Vec<Body> {
         let now = Instant::now();
         let tai = self.clocks.tai_ns();
@@ -3401,7 +3536,30 @@ impl Contact {
         let superseded = |index: u64| self.superseded(index, committed);
         let restamps = |index: u64| log.restamps(index);
         let log_id_at = |index: u64| log.log_id_at(index);
-        let decided = |index: u64, term: u64| self.first_decision(index, term).is_some();
+        let decided = |index: u64, term: u64| self.decided(index, term);
+        let (me, handed) = (self.id, st.handed);
+        let peers = &st.peers;
+        let answered = |id: NodeId, index: u64| {
+            index
+                <= if id == me {
+                    handed
+                } else {
+                    // Copies another voter relays carry no slack: heard
+                    // through those alone, it applied what its log holds
+                    // once it is ready.
+                    peers.get(&id).map_or(0, |p| {
+                        let direct = p.last.as_ref().map(|d| since(now, d.received));
+                        let relayed = direct.is_none_or(|age| age > fresh)
+                            && p.relayed.as_ref().is_some_and(|(_, own)| own.ready);
+                        p.answered.max(if relayed { p.matched } else { 0 })
+                    })
+                }
+        };
+        let outlasted = |index: u64, at: u64| {
+            self.original(index)
+                .is_none_or(|(_, r)| at > r.stamp + crate::state_machine::AHEAD_MAX)
+        };
+        let engine_body = |index: u64| self.engine_body(index);
         let leader_log = crate::decide::LeaderLog {
             log_id_at: &log_id_at,
             committed,
@@ -3409,6 +3567,9 @@ impl Contact {
             own_term_committed,
             restamps: &restamps,
             superseded: &superseded,
+            engine_body: &engine_body,
+            answered: &answered,
+            outlasted: &outlasted,
             decided: &decided,
         };
         let mut decided = st
@@ -3976,8 +4137,8 @@ impl Contact {
     }
 
     /// The lead a decision on an unresolved entry or a `Baseline` is
-    /// stamped with: what the entries applied lately needed, up to
-    /// [`crate::schedule::EXTRA_LEAD`] past the cap ([`Lead::wanted`]).
+    /// stamped with: what the entries applied lately needed
+    /// ([`Lead::wanted`]).
     /// Stamped with a lead the commit outlasts, a restamp or void is late
     /// again and decided in turn, and a `Baseline` lapses for the replica
     /// it names.
@@ -4021,7 +4182,8 @@ impl Contact {
         // hand-over moves no input, so the mismatch counts on across one;
         // once an entry re-routed or detached an input since, it counts
         // anew, though the flows it left may equal those it began with.
-        let lead = self.timing.max_apply_lead + crate::schedule::EXTRA_LEAD;
+        let lead = (self.timing.max_apply_lead + crate::schedule::EXTRA_LEAD)
+            .max(Duration::from_nanos(time_of(st.lead.wanted())));
         let product = st.resync.due(now).then(|| self.log.product_state().2);
         if let Some(state) = &product {
             let off = (self.audio.as_ref())
@@ -4423,7 +4585,15 @@ pub(crate) async fn run(
                 }
                 // Decisions are the leader's, and pause in an election.
                 if shared.leads() {
-                    let term = shared.raft.metrics().borrow_watched().current_term;
+                    let (term, matched) = {
+                        let seen = shared.raft.metrics();
+                        let seen = seen.borrow_watched();
+                        let matched: Vec<_> = (seen.replication.iter().flatten())
+                            .map(|(&id, at)| (id, at.as_ref().map_or(0, |at| at.index)))
+                            .collect();
+                        (seen.current_term, matched)
+                    };
+                    contact.matched(&matched);
                     for body in contact.decisions(term) {
                         let _ = queue.send(crate::Queued::Entry {
                             body,

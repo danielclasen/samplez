@@ -32,6 +32,10 @@ pub struct Lead {
     /// The most lead an entry needed, by the slack of this minute and of
     /// the last ([`Lead::needs`]).
     needed: [u64; 2],
+    /// As `needed`, by the slack of the leader and the baseline alone,
+    /// this [`COMMIT_WINDOW`] and the last ([`Lead::commit_needs`]).
+    commit_needed: [u64; 2],
+    commit_start: Instant,
     /// The stamping index at the last raise: entries stamped below it
     /// carry the lead from before it.
     raised_at: u64,
@@ -47,7 +51,12 @@ const MINUTES: usize = 10;
 /// rises ([`Lead::new_term`]).
 pub const FAST_MINUTES: usize = 1;
 
-/// How far past the cap [`Lead::wanted`] goes at most.
+/// How long half of what the leader and the baseline needed is kept: a
+/// slow sync holds entries past [`EXTRA_LEAD`] for two of these at most.
+pub const COMMIT_WINDOW: Duration = Duration::from_secs(5);
+
+/// How far past the cap [`Lead::wanted`] goes at most for a replica that
+/// is neither the leader nor the baseline.
 pub const EXTRA_LEAD: Duration = Duration::from_millis(64);
 
 /// Slack in blocks, from [`Slacks::LOW`] blocks below 0, one bucket a
@@ -92,6 +101,8 @@ impl Lead {
             minute,
             capped: false,
             needed: [0; 2],
+            commit_needed: [0; 2],
+            commit_start: Instant::now(),
             raised_at: 0,
         }
     }
@@ -107,6 +118,7 @@ impl Lead {
     pub fn new_term(&mut self) {
         self.capped = false;
         self.needed = [0; 2];
+        self.commit_needed = [0; 2];
         self.raised_at = 0;
         self.fast = true;
         self.minutes = VecDeque::from([Slacks::new()]);
@@ -131,21 +143,46 @@ impl Lead {
     /// `lead - slack + 2B` to keep the slack the lead keeps.
     pub fn needs(&mut self, lead: u64, slack: i64) {
         self.roll();
-        let needed = (lead as i64 - slack + 2 * self.block as i64).max(0) as u64;
+        let needed = self.needed_at(lead, slack);
         self.needed[1] = self.needed[1].max(needed);
     }
 
-    /// The lead the entries applied this minute and the last needed, at
-    /// least the lead and at most [`EXTRA_LEAD`] past the cap, in whole
-    /// blocks below [`AHEAD_MAX`]: past the cap, what an entry needs to
-    /// apply in time. Further past its stamp than `AHEAD_MAX` an entry
-    /// would take effect at its stamp instead, already passed.
+    /// As [`Lead::needs`], on the leader or the baseline: an entry late
+    /// on either is late for the set, so this need is followed past
+    /// [`EXTRA_LEAD`]. One no lead covers, as after an outage, is not.
+    pub fn commit_needs(&mut self, lead: u64, slack: i64) {
+        self.roll();
+        let needed = self.needed_at(lead, slack);
+        if needed <= self.furthest() {
+            self.commit_needed[1] = self.commit_needed[1].max(needed);
+        }
+    }
+
+    fn needed_at(&self, lead: u64, slack: i64) -> u64 {
+        (lead as i64 - slack + 2 * self.block as i64).max(0) as u64
+    }
+
+    /// The furthest past its stamp an entry is stamped: further than
+    /// [`AHEAD_MAX`] it would take effect at its stamp instead, already
+    /// passed.
+    fn furthest(&self) -> u64 {
+        AHEAD_MAX / self.block * self.block - self.block
+    }
+
+    /// The lead the entries applied lately needed, at least the lead, in
+    /// whole blocks: on any counted replica this minute and the last, at
+    /// most [`EXTRA_LEAD`] past the cap, and on the leader and the
+    /// baseline within [`COMMIT_WINDOW`] and the one before, below
+    /// [`AHEAD_MAX`].
     pub fn wanted(&self) -> u64 {
         let b = self.block;
         let extra = index_at(EXTRA_LEAD.as_nanos() as u64);
-        let most = ((self.max + extra) / b * b).min(AHEAD_MAX / b * b - b);
+        let most = ((self.max + extra) / b * b).min(self.furthest());
         let needed = self.needed[0].max(self.needed[1]);
-        needed.next_multiple_of(b).min(most).max(self.lead)
+        let commit = self.commit_needed[0].max(self.commit_needed[1]);
+        (needed.next_multiple_of(b).min(most))
+            .max(commit.next_multiple_of(b))
+            .max(self.lead)
     }
 
     /// The 0.01 % quantile of the slack over the minutes kept, in whole
@@ -204,6 +241,10 @@ impl Lead {
     /// commands with less than they need. Below the cap the slack alone
     /// decides.
     pub fn roll(&mut self) {
+        while self.commit_start.elapsed() >= COMMIT_WINDOW {
+            self.commit_start += COMMIT_WINDOW;
+            self.commit_needed = [self.commit_needed[1], 0];
+        }
         while self.minute_start.elapsed() >= self.minute {
             self.minute_start += self.minute;
             self.needed = [self.needed[1], 0];
@@ -425,6 +466,22 @@ mod tests {
         lead.add(-(400 * b as i64), 0, 0);
         lead.needs(lead.samples(), -(1000 * b as i64));
         assert_eq!(lead.wanted(), AHEAD_MAX / b * b - b, "below AHEAD_MAX");
+    }
+
+    /// What the leader or the baseline needed is followed past the cap,
+    /// one slow sync's for ten seconds at most; a need no lead covers is
+    /// not.
+    #[tokio::test(start_paused = true)]
+    async fn the_lead_a_commit_needs_goes_past_the_cap_and_comes_back() {
+        let mut lead = Lead::new(B, 30 * B, 50 * B);
+        lead.add(-(300 * B as i64), 0, 0);
+        lead.commit_needs(50 * B, -(20_000 * B as i64));
+        assert_eq!(lead.stamping(), 50 * B, "an outage");
+        lead.commit_needs(50 * B, -(300 * B as i64));
+        assert_eq!(lead.stamping(), 352 * B, "a slow sync");
+        tokio::time::advance(2 * COMMIT_WINDOW).await;
+        lead.roll();
+        assert_eq!(lead.stamping(), 50 * B);
     }
 
     #[tokio::test(start_paused = true)]

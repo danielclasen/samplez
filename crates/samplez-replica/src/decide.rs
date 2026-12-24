@@ -5,8 +5,11 @@
 //! it stands when the baseline applied it there, and nothing is appended;
 //! else a `Restamp` gives it a fresh `at_index`, or a `Void` resolves it
 //! when it is an engine body a later committed entry supersedes, or once
-//! three restamps were late. A product entry's restamp or void re-asserts
-//! the state at its own place, so no later entry is undone. An id the
+//! three restamps of an engine body were late. It waits until the
+//! baseline reported how late it applied the entry, so that the next
+//! restamp is stamped with a lead that covers it. A product entry is
+//! restamped until it is in time, which re-asserts the state at its own
+//! place, so no later entry is undone. An id the
 //! leader's log does not hold is voided once the leader committed an
 //! entry of its own term, or draws a purge-point verdict at or below the
 //! leader's purge point. Replicas that hold an entry unresolved where it
@@ -25,13 +28,26 @@ use crate::entry::{Baseline, Body, NodeId, Request};
 use crate::report::{Own, status_of};
 use crate::snapshot::StoredLogId;
 
-/// Restamps of one entry at most; a fourth late one voids it and the
-/// writer's session gets `command_late`.
+/// Restamps of an engine body at most; a fourth late one voids it, and
+/// the leader decides its input anew. A product entry is restamped until
+/// it is in time: the state holds what it set, so voided late it would
+/// never reach an engine.
 pub const RESTAMPS_MAX: u32 = 3;
 
 /// How long a decision appended is not appended again while the log does
 /// not show it.
 const INFLIGHT: Duration = Duration::from_secs(1);
+
+/// How long an entry waits at most for the baseline to report how late it
+/// applied it ([`LeaderLog::answered`]) before it is restamped all the
+/// same: half of [`PASSED`](crate::state_machine::PASSED), before the
+/// state forgets the entry.
+const ANSWER_MAX: Duration = Duration::from_secs(5);
+
+/// How long after a product entry was restamped past [`RESTAMPS_MAX`], and
+/// the baseline applied it, the leader refuses commands
+/// ([`crate::contact::Contact::behind`]).
+const BEHIND: Duration = Duration::from_secs(3);
 
 /// Decisions kept in flight at most; the oldest goes first.
 const INFLIGHT_MAX: usize = 1024;
@@ -51,6 +67,19 @@ pub(crate) struct LeaderLog<'a> {
     /// at an index, through the restamps behind it, sets: a restamp would
     /// undo it.
     pub superseded: &'a dyn Fn(u64) -> bool,
+    /// Whether the entry at an index, through the restamps behind it, is
+    /// an engine body, not one that changed the product.
+    pub engine_body: &'a dyn Fn(u64) -> bool,
+    /// Whether nothing more is to be learned of how late a replica applied
+    /// the entry at an index: a restamp before would be ordered with a lead
+    /// that failed already, and wait there behind the entry. True early
+    /// where the replica knew the commit and has not applied it, which
+    /// costs a restamp.
+    pub answered: &'a dyn Fn(NodeId, u64) -> bool,
+    /// Whether the entry at an index, late at an `at_index`, was first
+    /// ordered longer before that than any lead covers, or was restamped
+    /// more than [`RESTAMPS_MAX`] times.
+    pub outlasted: &'a dyn Fn(u64, u64) -> bool,
     /// A decision on (index, term) is in the log, committed or not.
     pub decided: &'a dyn Fn(u64, u64) -> bool,
 }
@@ -68,7 +97,7 @@ pub(crate) struct Decided {
 pub struct Counts {
     pub restamps: u64,
     pub voids: u64,
-    /// Voids after three late restamps.
+    /// Entries late again after three restamps.
     pub command_late: u64,
     pub purge_points: u64,
     /// Unresolved entries found standing.
@@ -82,6 +111,16 @@ pub(crate) struct Decider {
     /// not yet known here: the statuses a report carries span only the
     /// latest blocks, so a commit learned later would find none.
     seen: BTreeMap<(u64, u64, u64), Seen>,
+    /// Since when an entry waits for an answer ([`ANSWER_MAX`]): anew
+    /// under another leader, and once no live replica lists it for a
+    /// period.
+    waits: BTreeMap<(u64, u64, u64), Instant>,
+    /// The product entry last restamped past [`RESTAMPS_MAX`], longer after
+    /// its first order than a lead covers, and when, or when the baseline
+    /// was last seen not to have applied it.
+    behind: Option<(Instant, u64)>,
+    /// The baseline named last, until it applies.
+    renamed: Option<(NodeId, Instant)>,
     pub counts: Counts,
 }
 
@@ -138,6 +177,15 @@ impl Decider {
     pub fn step_down(&mut self) {
         self.inflight.clear();
         self.seen.clear();
+        self.waits.clear();
+        self.renamed = None;
+        self.behind = None;
+    }
+
+    /// A product entry was restamped past [`RESTAMPS_MAX`] lately.
+    pub fn behind(&self, now: Instant) -> bool {
+        self.behind
+            .is_some_and(|(at, _)| now.duration_since(at) < BEHIND)
     }
 
     /// The decisions on the entries the live audio replicas report
@@ -165,9 +213,22 @@ impl Decider {
                     .insert(a.id);
             }
         }
+        self.waits.retain(|k, _| reported.contains_key(k));
+        self.renamed.take_if(|(id, at)| {
+            now.duration_since(*at) >= INFLIGHT || baseline.is_some_and(|b| b.replica == *id)
+        });
         let mut out = Decided::default();
         let base = baseline.and_then(|b| live.iter().find(|a| a.id == b.replica));
-        let next = renamed.and_then(|b| live.iter().find(|a| a.id == b.replica));
+        if self.behind(now)
+            && let (Some((at, index)), Some(b)) = (&mut self.behind, base)
+            && !(log.answered)(b.id, *index)
+        {
+            *at = now;
+        }
+        if let Some(b) = renamed {
+            self.renamed = Some((b.replica, now));
+        }
+        let next = (self.renamed).and_then(|(id, _)| live.iter().find(|a| a.id == id));
         for (k, (id, at, by)) in reported {
             if id.index & UNLISTED_BIT != 0
                 || self.inflight.contains_key(&k)
@@ -202,7 +263,8 @@ impl Decider {
             }
             let kb = at / timing.block;
             // A newly named baseline holding it unresolved: re-decided
-            // with the rename.
+            // with the rename, and not standing on the old one until that
+            // applies.
             let on_next = next.is_some_and(|n| n.own.is_some_and(|o| lists(o, id)));
             let now_seen = match base.and_then(|b| b.own) {
                 _ if on_next => Some(Seen::Decide),
@@ -239,12 +301,28 @@ impl Decider {
                 }
                 Some(Seen::Decide) => {}
             }
+            let superseded = (log.superseded)(id.index);
+            // The baseline listing it no longer, as one named since: then
+            // those that do.
+            let answered = match base.filter(|b| by.contains(&b.id)) {
+                Some(b) => (log.answered)(b.id, id.index),
+                None => by.iter().all(|&r| (log.answered)(r, id.index)),
+            };
+            if !superseded && !answered {
+                let since = *self.waits.entry(k).or_insert(now);
+                if now.duration_since(since) < ANSWER_MAX {
+                    continue;
+                }
+            }
             self.seen.remove(&k);
             let late = (log.restamps)(id.index);
-            if late >= RESTAMPS_MAX || (log.superseded)(id.index) {
-                if late >= RESTAMPS_MAX {
-                    self.counts.command_late += 1;
-                }
+            let late_again = late >= RESTAMPS_MAX;
+            let last = late_again && (log.engine_body)(id.index);
+            if late_again && !last && (log.outlasted)(id.index, at) {
+                self.behind = Some((now, id.index));
+            }
+            self.counts.command_late += u64::from(late == RESTAMPS_MAX);
+            if last || superseded {
                 self.counts.voids += 1;
                 out.append.push(Body::Void {
                     revision: id.index,
@@ -359,7 +437,11 @@ mod tests {
         own_term: bool,
         restamps: u32,
         superseded: bool,
+        engine_body: bool,
         decided: bool,
+        /// The replica that has not answered.
+        unanswered: Option<NodeId>,
+        outlasted: bool,
     }
 
     impl Default for Log {
@@ -371,7 +453,10 @@ mod tests {
                 own_term: true,
                 restamps: 0,
                 superseded: false,
+                engine_body: true,
                 decided: false,
+                unanswered: None,
+                outlasted: true,
             }
         }
     }
@@ -394,6 +479,7 @@ mod tests {
         let restamps = |_| log.restamps;
         let superseded = |_| log.superseded;
         let decided = |_, _| log.decided;
+        let engine_body = |_| log.engine_body;
         let view = LeaderLog {
             log_id_at: &held,
             committed: log.committed,
@@ -401,6 +487,9 @@ mod tests {
             own_term_committed: log.own_term,
             restamps: &restamps,
             superseded: &superseded,
+            engine_body: &engine_body,
+            answered: &|r, _| log.unanswered != Some(r),
+            outlasted: &|_, _| log.outlasted,
             decided: &decided,
         };
         let b = base.map(baseline);
@@ -526,7 +615,8 @@ mod tests {
         assert_eq!(judged.diverged, [2].into(), "equal hashes, still diverged");
     }
 
-    /// Three restamps late again void the entry and count `command_late`;
+    /// Three restamps late again void an engine body and count
+    /// `command_late`;
     /// an entry a later committed one fully supersedes is voided at once.
     #[tokio::test(start_paused = true)]
     async fn a_fourth_late_decision_voids_the_entry() {
@@ -551,6 +641,79 @@ mod tests {
             let mut d = Decider::default();
             assert_eq!(decide(&mut d, &owns, Some(1), &log).append, [want]);
             assert_eq!(d.counts.command_late, late);
+        }
+    }
+
+    /// A product entry late again after three restamps is restamped on,
+    /// never voided: the state holds what it set. It counts once, and the
+    /// leader is behind until none was for [`BEHIND`].
+    #[tokio::test(start_paused = true)]
+    async fn a_product_entry_is_restamped_until_it_is_in_time() {
+        let owns = vec![(1, false, own(Kind::Committed, &[id(7, 2)]))];
+        let mut d = Decider::default();
+        for restamps in [2, 3, 4] {
+            let log = Log {
+                restamps,
+                engine_body: false,
+                ..Log::default()
+            };
+            d.inflight.clear();
+            assert_eq!(decide(&mut d, &owns, Some(1), &log).append, [restamp(7, 2)]);
+            assert_eq!(d.behind(Instant::now()), restamps >= RESTAMPS_MAX);
+        }
+        assert_eq!((d.counts.command_late, d.counts.voids), (1, 0));
+        tokio::time::advance(BEHIND).await;
+        assert!(!d.behind(Instant::now()));
+    }
+
+    /// Late four times within what a lead covers, as while the lead rises,
+    /// the leader is not behind.
+    #[tokio::test(start_paused = true)]
+    async fn late_again_within_what_a_lead_covers_is_not_behind() {
+        let owns = vec![(1, false, own(Kind::Committed, &[id(7, 2)]))];
+        let mut d = Decider::default();
+        let log = Log {
+            restamps: RESTAMPS_MAX,
+            engine_body: false,
+            outlasted: false,
+            ..Log::default()
+        };
+        assert_eq!(decide(&mut d, &owns, Some(1), &log).append, [restamp(7, 2)]);
+        assert!(!d.behind(Instant::now()));
+    }
+
+    /// An entry is restamped once the baseline reported how late it
+    /// applied it, else after [`ANSWER_MAX`]; where the baseline does not
+    /// list it, as one named since the block was judged, once those that
+    /// do reported.
+    #[tokio::test(start_paused = true)]
+    async fn an_entry_is_restamped_once_its_lateness_is_known() {
+        let e = id(7, 2);
+        let listed = |kind| own(kind, &[e]);
+        let baseline = vec![
+            (1, false, listed(Kind::Committed)),
+            (2, false, listed(Kind::Committed)),
+        ];
+        let other = vec![
+            (1, false, own(Kind::Withheld, &[])),
+            (2, false, listed(Kind::Withheld)),
+        ];
+        for (owns, waits_for) in [(&baseline, 1), (&other, 2)] {
+            for answers in [false, true] {
+                let mut d = Decider::default();
+                let mut log = Log {
+                    unanswered: Some(waits_for),
+                    ..Log::default()
+                };
+                assert_eq!(decide(&mut d, owns, Some(1), &log).append, []);
+                if answers {
+                    log.unanswered = Some(3 - waits_for);
+                } else {
+                    tokio::time::advance(ANSWER_MAX).await;
+                }
+                let out = decide(&mut d, owns, Some(1), &log);
+                assert_eq!(out.append, [restamp(7, 2)]);
+            }
         }
     }
 
@@ -605,7 +768,7 @@ mod tests {
             (1, false, own(Kind::Held, &[])),
             (2, false, own(Kind::Committed, &[e])),
         ];
-        let audio: Vec<Voter> = owns
+        let mut audio: Vec<Voter> = owns
             .iter()
             .map(|(id, silent, own)| Voter {
                 id: *id,
@@ -625,6 +788,9 @@ mod tests {
             own_term_committed: true,
             restamps: &zero,
             superseded: &whole,
+            engine_body: &|_| true,
+            answered: &|_, _| true,
+            outlasted: &|_, _| false,
             decided: &no,
         };
         let (old, new) = (baseline(1), baseline(2));
@@ -634,6 +800,25 @@ mod tests {
         assert_eq!(none.append, []);
         let again = d.decide(&audio, Some(&old), Some(&new), &view, &t, Instant::now());
         assert_eq!(again.append, [restamp(7, 2)]);
+
+        // Waiting for another that lists it, it does not stand on the old
+        // baseline before the rename applied.
+        let third = Voter { id: 3, ..audio[1] };
+        audio.push(third);
+        let stands = own(Kind::Committed, &[]);
+        audio[0].own = Some(&stands);
+        let mut d = Decider::default();
+        let now = Instant::now();
+        let waiting = LeaderLog {
+            answered: &|r, _| r != 3,
+            ..view
+        };
+        let first = d.decide(&audio, Some(&old), Some(&new), &waiting, &t, now);
+        assert_eq!(first, Decided::default());
+        let applying = d.decide(&audio, Some(&old), None, &waiting, &t, now);
+        assert_eq!(applying, Decided::default());
+        let applied = d.decide(&audio, Some(&new), None, &waiting, &t, now);
+        assert_eq!(applied.append, [restamp(7, 2)]);
     }
 
     #[test]

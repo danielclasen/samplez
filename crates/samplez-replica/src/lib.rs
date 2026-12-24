@@ -342,6 +342,28 @@ pub(crate) enum Queued {
     },
 }
 
+/// The log's answer to an entry written.
+type WriteAnswer = Result<
+    openraft::raft::ClientWriteResponse<TypeConfig>,
+    RaftError<TypeConfig, ClientWriteError<TypeConfig>>,
+>;
+
+/// An entry handed to the log, until it applied here or was refused: a
+/// write that timed out goes on.
+#[derive(Clone, Copy, PartialEq)]
+struct Flight {
+    since: Instant,
+    term: u64,
+    /// The entry it decides.
+    decides: Option<(u64, u64)>,
+}
+
+/// How long an entry may be in flight before no other is written: what is
+/// written meanwhile could not commit before it, and is stamped so close
+/// to it that neither makes the state forget the other
+/// ([`state_machine::PASSED`]).
+const FLIGHT_MAX: Duration = Duration::from_millis(2500);
+
 /// What the writer and the peer handlers share.
 pub(crate) struct Shared {
     settings: Settings,
@@ -371,6 +393,8 @@ pub(crate) struct Shared {
     quiescing: AtomicBool,
     /// Proposals between the leadership check and openraft's answer.
     proposing: AtomicUsize,
+    /// The entries written and not answered by the log yet.
+    flights: Arc<Mutex<Vec<Flight>>>,
     /// The product revision this replica applied.
     revision: Box<dyn Fn() -> u64 + Send + Sync>,
     /// The cluster id: [`Settings::epoch`] until an empty volume takes on
@@ -582,6 +606,7 @@ impl<P: Product> Replica<P> {
             heartbeat: Duration::from_millis(raft_config.heartbeat_interval),
             quiescing: AtomicBool::new(false),
             proposing: AtomicUsize::new(0),
+            flights: Arc::default(),
             marking: AtomicBool::new(false),
             revision: {
                 let store = store.clone();
@@ -1220,6 +1245,82 @@ impl Shared {
         *self.status.lock().expect("status lock poisoned") = status;
     }
 
+    /// Whether an entry that decides `decides` is in flight, or for none
+    /// one longer than [`FLIGHT_MAX`].
+    fn flies(&self, decides: Option<(u64, u64)>) -> bool {
+        let term = self.raft.metrics().borrow_watched().current_term;
+        self.flights
+            .lock()
+            .expect("flights lock poisoned")
+            .iter()
+            .any(|f| {
+                f.term == term
+                    && match decides {
+                        Some(_) => f.decides == decides,
+                        None => f.since.elapsed() >= FLIGHT_MAX,
+                    }
+            })
+    }
+
+    /// Hands `request` to the log, where it goes on when the wait for its
+    /// answer ends before.
+    fn send(&self, request: Request) -> impl Future<Output = WriteAnswer> + use<> {
+        let flight = Flight {
+            since: Instant::now(),
+            term: self.raft.metrics().borrow_watched().current_term,
+            decides: request.body.decides(),
+        };
+        self.flights
+            .lock()
+            .expect("flights lock poisoned")
+            .push(flight);
+        let (raft, flights) = (self.raft.clone(), self.flights.clone());
+        let written = tokio::spawn(async move {
+            let answer = raft.client_write(request).await;
+            let mut flights = flights.lock().expect("flights lock poisoned");
+            if let Some(n) = flights.iter().position(|f| *f == flight) {
+                flights.remove(n);
+            }
+            answer
+        });
+        async move {
+            match written.await {
+                Ok(answer) => answer,
+                // The runtime ends.
+                Err(_) => std::future::pending().await,
+            }
+        }
+    }
+
+    /// What an entry stamped `stamp` has to wait for
+    /// ([`contact::Contact::overdue`]).
+    fn overdue(&self, stamp: u64) -> Option<contact::Overdue> {
+        if self.flies(None) {
+            return Some(contact::Overdue::Unapplied);
+        }
+        self.contact.get()?.overdue(stamp)
+    }
+
+    /// Orders what `overdue` asks for, or gives it time, until `deadline`.
+    async fn clear(&self, overdue: contact::Overdue, deadline: Instant, estimate: &Estimate) {
+        if let contact::Overdue::Late { revision, term, .. } = overdue
+            && !self.flies(Some((revision, term)))
+        {
+            let body = Body::Restamp {
+                revision,
+                term,
+                at_index: 0,
+                paths: Vec::new(),
+                generation: None,
+            };
+            let ordered = Box::pin(self.order_entry(body, deadline, true, estimate)).await;
+            if ordered.is_ok() {
+                return;
+            }
+        }
+        tokio::time::sleep(self.heartbeat / 10).await;
+    }
+
     /// Orders an entry: appends it as leader, else forwards it to the
     /// leader, until `deadline`.
     async fn order_entry(
@@ -1231,21 +1332,49 @@ impl Shared {
     ) -> Result<(), Refused> {
         loop {
             if let Some(_proposing) = self.propose() {
+                // Decided again while the first decision waited here or is
+                // written: a second one would contradict every replica that
+                // took the first.
+                if let Some((index, term)) = body.decides()
+                    && (self.flies(Some((index, term)))
+                        || (self.contact.get()).is_some_and(|c| c.decided(index, term)))
+                {
+                    return Ok(());
+                }
                 let mut body = body.clone();
                 self.classify(&mut body, estimate).await;
                 let stamped = self.stamp(body.needs_generation(), estimate);
                 let stamp = match stamped {
                     Ok(stamp) => stamp,
-                    // One pending generation at a time: wait for it.
-                    Err(contact::StampRefusal::GenerationPending)
-                        if Instant::now() + self.heartbeat < deadline =>
-                    {
+                    // One pending generation at a time, and a full list of
+                    // entries ahead: wait for it.
+                    Err(
+                        contact::StampRefusal::GenerationPending
+                        | contact::StampRefusal::FutureListFull,
+                    ) if Instant::now() + self.heartbeat < deadline => {
                         drop(_proposing);
                         tokio::time::sleep(self.heartbeat / 10).await;
                         continue;
                     }
                     Err(refusal) => return Err(stamp_refused(refusal)),
                 };
+                let mut keep = None;
+                match self.overdue(stamp.stamp) {
+                    None => {}
+                    Some(contact::Overdue::Late {
+                        revision,
+                        term,
+                        keep: next,
+                    }) if body.decides() == Some((revision, term)) => keep = next,
+                    Some(overdue) => {
+                        drop(_proposing);
+                        self.clear(overdue, deadline, estimate).await;
+                        if Instant::now() + self.heartbeat < deadline {
+                            continue;
+                        }
+                        return Err(Refused::Unavailable("timed out".into()));
+                    }
+                }
                 // A later index asked for is kept. A decision or a
                 // `Baseline` takes the lead the entries lately needed, past
                 // the cap: stamped with the lead at the cap, it is late
@@ -1276,13 +1405,12 @@ impl Shared {
                         "Baseline stamped"
                     );
                 }
+                let b = self.settings.block;
                 let request = Request {
-                    stamp: stamp.stamp,
+                    stamp: keep.map_or(stamp.stamp, |k| stamp.stamp.min(k / b * b)),
                     body,
                 };
-                return match tokio::time::timeout_at(deadline, self.raft.client_write(request))
-                    .await
-                {
+                return match tokio::time::timeout_at(deadline, self.send(request)).await {
                     Ok(Ok(_)) => Ok(()),
                     // Never appended: no quorum within the lease, or
                     // another leader by now.
@@ -1343,13 +1471,16 @@ impl Shared {
             if let Some(proposing) = self.propose() {
                 let stamp = match self.stamp(generation, estimate) {
                     Ok(stamp) => stamp,
-                    // One pending generation at a time: wait for it
+                    // One pending generation at a time, and a full list of
+                    // entries ahead, as a long lead fills it: wait for it
                     // proposing nothing, so a quiesce goes on meanwhile,
                     // and check the leadership again.
-                    Err(contact::StampRefusal::GenerationPending)
-                        if items
-                            .iter()
-                            .any(|item| Instant::now() + self.heartbeat < item.deadline) =>
+                    Err(
+                        contact::StampRefusal::GenerationPending
+                        | contact::StampRefusal::FutureListFull,
+                    ) if items
+                        .iter()
+                        .any(|item| Instant::now() + self.heartbeat < item.deadline) =>
                     {
                         drop(proposing);
                         tokio::time::sleep(self.heartbeat / 10).await;
@@ -1360,6 +1491,13 @@ impl Shared {
                         return;
                     }
                 };
+                if let Some(overdue) = self.overdue(stamp.stamp) {
+                    drop(proposing);
+                    let latest = items.iter().map(|item| item.deadline).max();
+                    self.clear(overdue, latest.expect("not empty"), estimate)
+                        .await;
+                    continue;
+                }
                 let written = self.write_locally(items, stamp, estimate, generation).await;
                 drop(proposing);
                 match written {
@@ -1410,6 +1548,11 @@ impl Shared {
         // product state.
         if let Some(id) = self.contact.get().and_then(|c| c.config_differs()) {
             let refused = Refused::Unavailable(format!("config: replica {id} differs"));
+            return answer_all(items, refused);
+        }
+        // What it set would be acknowledged and reach no engine for now.
+        if self.contact.get().is_some_and(|c| c.behind()) {
+            let refused = Refused::Unavailable("commits outlast the apply lead".into());
             return answer_all(items, refused);
         }
         // A command first received longer ago than the set deduplicates
@@ -1467,7 +1610,7 @@ impl Shared {
             stamp: stamp.stamp,
             body: Body::Commands(batch.into_commands()),
         };
-        let written = tokio::time::timeout_at(latest, self.raft.client_write(request)).await;
+        let written = tokio::time::timeout_at(latest, self.send(request)).await;
         let outcomes = match written {
             Ok(Ok(written)) => written.data.0,
             // The second one's entry was truncated by the next leader, or

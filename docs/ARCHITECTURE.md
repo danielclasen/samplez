@@ -205,12 +205,40 @@ after one clean minute instead of ten, at a block a minute. The leader
 keeps the lead each entry applied on a counted audio replica needed, over
 the current minute and the last, and stamps every decision on an
 unresolved entry and every `Baseline` with it, and at the cap every
-command too, up to 64 ms past `max_apply_lead`, in whole blocks and under
-one second past the stamp. One slow replica therefore raises the latency
-of every command by up to 64 ms while the lead is capped. The lead does
+command too, up to 64 ms past `max_apply_lead`, in whole blocks. What the
+leader or the baseline needed is followed further, up to one second past
+the stamp, for five to ten seconds (`schedule::COMMIT_WINDOW`): an entry
+late on either is late for the set. Another slow replica therefore raises
+the latency of every command by up to 64 ms while the lead is capped, a
+slow leader or baseline by what its applies take. The lead does
 not fall while entries need more than it; after two minutes without
 entries the need is forgotten. A command appended while a decision is
-ahead takes effect no earlier than the decision.
+ahead takes effect no earlier than the decision. Where the entries ahead
+fill the 64 places an engine has for them, the writer waits.
+
+The leader writes no second decision on an entry, one still being written
+counted. An `InputDown` or `InputUp` late again after three restamps is
+voided and its input decided anew. A command or lease expiry is restamped
+until it is in time, as the product state holds what it set. The leader
+restamps an entry once the baseline reported how late it applied it, or,
+where the baseline does not list it, once the replicas that do reported.
+One heard through another voter alone sends no such report and has to have
+applied the entry. The lead then covers what made it late, as far as that
+is known, and a stalled replica does not collect a restamp for every
+commit of the others. The leader waits at most 5 s (`decide::ANSWER_MAX`),
+counted anew by another leader and once no live replica lists the entry
+for a period. With the fourth restamp of an entry first ordered more than
+one second (`AHEAD_MAX`) before, and with every later one, it refuses
+commands as unavailable, until 3 s after the baseline applied the entry
+restamped.
+
+The state forgets what an entry derived once one stamped ten seconds past
+it applies (`state_machine::PASSED`), and a restamp of a forgotten entry
+derives nothing. So the leader restamps a late entry that old before it
+orders any other, and writes nothing while an entry of its own has been in
+flight for 2.5 s (`Contact::overdue`). That covers what is late on the
+leader or the baseline. Where both hold the entry and another replica does
+not, that replica can hold it unresolved until it rebuilds.
 
 A client command that would re-route an input (`Product::reroutes`) is
 ordered alone on the generation path, stamped the lead and the longest
@@ -359,7 +387,7 @@ the attempts' backoff:
 
 - when its input reads another flow than its applied state names, as one
   does after holding a `Route` unresolved that stands, once the mismatch
-  outlasts `max_apply_lead` and 64 ms
+  outlasts `max_apply_lead` and 64 ms, or the longer lead entries need
   (`samplez_replica_resync_rebuilt_for_flows_total`); a copy carries no
   flows. A page that still differs then resyncs;
 - when its committing peers all report other keys

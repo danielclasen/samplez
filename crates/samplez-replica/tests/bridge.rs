@@ -1902,13 +1902,16 @@ fn a_rebuild_waits_for_a_floor_the_lead_and_a_build_ahead() {
         last_id: 1,
         ..Default::default()
     };
-    audio.drop_engine();
-    // 180 ms ahead: past the 100 ms a rebuild waits beyond the lead.
-    let now = (engine.progress().unwrap().processed.unwrap() + 1) * B;
-    let floor = (now + 180 * 48).next_multiple_of(B);
-    assert!(audio.rebuild_engine(&state, floor), "rebuilt at the floor");
-    let installed = engine.progress().unwrap().processed.unwrap();
-    assert!(installed * B + B >= floor, "installed at {installed}");
+    // Past the 100 ms a rebuild waits beyond the lead, and as far ahead as
+    // the lead of a set whose commits are slow.
+    for ms in [180, 900] {
+        audio.drop_engine();
+        let now = (engine.progress().unwrap().processed.unwrap() + 1) * B;
+        let floor = (now + ms * 48).next_multiple_of(B);
+        assert!(audio.rebuild_engine(&state, floor), "rebuilt {ms} ms ahead");
+        let installed = engine.progress().unwrap().processed.unwrap();
+        assert!(installed * B + B >= floor, "installed at {installed}");
+    }
 }
 
 /// Two mono input slots reading one flow into one output, as a product

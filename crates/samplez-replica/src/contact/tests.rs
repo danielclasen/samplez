@@ -3326,10 +3326,10 @@ fn slack_of_an_earlier_terms_entry_does_not_raise_the_lead() {
     };
     let mut st = f.contact.lock();
     let start = st.lead.samples();
-    add_slack(&mut st, f.log.as_ref(), 2, &late(5), 0);
+    add_slack(&mut st, f.log.as_ref(), 1, 2, &late(5), 0);
     assert_eq!(st.lead.samples(), start, "term 1 entry under term 2");
     assert!(st.lead_raised_by.is_none());
-    add_slack(&mut st, f.log.as_ref(), 2, &late(6), 0);
+    add_slack(&mut st, f.log.as_ref(), 1, 2, &late(6), 0);
     assert!(st.lead.samples() > start, "term 2 entry raises it");
     assert_eq!(st.lead_raised_by, Some(2));
 }
@@ -3348,7 +3348,7 @@ fn a_new_term_keeps_the_lead_and_voids_the_cap() {
             samples: -(4000 * B as i64),
             stamp: 0,
         };
-        add_slack(&mut st, f.log.as_ref(), 2, &slack, 0);
+        add_slack(&mut st, f.log.as_ref(), 1, 2, &slack, 0);
         assert!(st.lead.capped);
     }
     let raised = f.contact.lock().lead.samples();
@@ -3375,9 +3375,9 @@ fn a_follower_skips_slack_of_an_earlier_terms_entry() {
     };
     let mut st = f.contact.lock();
     let start = st.lead.samples();
-    add_slack(&mut st, f.log.as_ref(), 2, &late(5), 0);
+    add_slack(&mut st, f.log.as_ref(), 1, 2, &late(5), 0);
     assert_eq!(st.lead.samples(), start);
-    add_slack(&mut st, f.log.as_ref(), 2, &late(99), 0);
+    add_slack(&mut st, f.log.as_ref(), 1, 2, &late(99), 0);
     assert!(st.lead.samples() > start, "no term known: counted");
 }
 
