@@ -1474,18 +1474,21 @@ async fn disabled_through_a_leader_restart(all_apart: bool) {
         "no replica contradicted and rebuilt: {:?}",
         shown(&set)
     );
-    // With nobody committing, the leader names the first replica as an
-    // output is enabled. Were another the baseline, it could start to
-    // commit in the same moment, and a page be committed by both.
+    // A baseline that is not the first replica: named in its place as an
+    // output is enabled, the first one would commit a page it commits too.
     let leads = set.replica(set.leader().await).clone();
     let named = || leads.store().with_state(|sm| sm.baseline.clone()).unwrap();
-    let mut first = named();
-    first.replica = ids[0];
-    first.order = Vec::new();
-    first.at_index = 0;
-    leads.append(Body::Baseline(first)).expect("taken");
+    let mut second = named();
+    second.replica = ids[1];
+    second.order = Vec::new();
+    second.at_index = 0;
+    leads.append(Body::Baseline(second)).expect("taken");
     sleep(Duration::from_millis(200)).await;
-    assert_eq!(named().replica, ids[0]);
+    assert_eq!(named().replica, ids[1]);
+    // Half a page before the next one, the two starts fall on one page.
+    while set.clock(ids[0]).samples() % 1024 / 48 != 10 {
+        sleep(Duration::from_millis(1)).await;
+    }
     // The kinds of page the replicas compute: the factor each one's pages
     // are apart by from now on.
     let kinds: BTreeSet<u32> = (ids.iter())
@@ -1530,6 +1533,7 @@ async fn disabled_through_a_leader_restart(all_apart: bool) {
         let hashes: BTreeSet<u64> = by.values().copied().collect();
         assert_eq!(hashes.len(), 1, "page {q} committed apart: {by:?}");
     }
+    assert_eq!(named().replica, ids[1], "renamed as an output was enabled");
     let shared = (committed.values()).filter(|by| by.len() == ids.len());
     assert!(
         shared.count() >= 4,

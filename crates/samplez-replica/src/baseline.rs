@@ -53,10 +53,11 @@ pub(crate) struct LeaderView<'a> {
     pub rank: &'a dyn Fn(NodeId) -> u8,
     /// The audio StatefulSet's target revision ([`crate::rollout`]).
     pub target: Option<&'a str>,
-    /// The leader's engine has outputs and the log disabled every one:
-    /// no replica writes, so no named replica's start bound lapses. False
-    /// on a leader without an engine.
-    pub nothing_to_write: bool,
+    /// The sample index at which this leader first saw an output to write
+    /// ([`Leader::writable`]). `None` while its engine has outputs and the
+    /// log disabled every one: no replica writes, so no named replica's
+    /// start bound lapses. A leader without an engine always has one.
+    pub writable_from: Option<u64>,
 }
 
 /// The leader's decisions, counted.
@@ -113,6 +114,8 @@ pub(crate) struct Leader {
     /// than the baseline's, as last logged: logged again only once the
     /// reason changes.
     refused: BTreeMap<NodeId, &'static str>,
+    /// [`LeaderView::writable_from`], kept while it leads.
+    writable_from: Option<u64>,
 }
 
 /// Which rule a `Baseline` the leader appends follows.
@@ -243,10 +246,22 @@ impl Leader {
         gone_now && now.duration_since(since) >= DEPARTED
     }
 
+    /// The sample index since which there is something to write, as this
+    /// leader saw it, for [`LeaderView::writable_from`]. A new leader did
+    /// not see when an output was enabled and counts from its first view.
+    pub fn writable(&mut self, nothing_to_write: bool, now: u64) -> Option<u64> {
+        self.writable_from = match self.writable_from {
+            _ if nothing_to_write => None,
+            from => from.or(Some(now)),
+        };
+        self.writable_from
+    }
+
     /// Leadership is lost: a verdict taken while leading does not rename
     /// a baseline in a later term.
     pub fn step_down(&mut self) {
         self.against = None;
+        self.writable_from = None;
         self.base_seen = None;
     }
 
@@ -425,10 +440,10 @@ impl Leader {
     }
 
     /// A named replica that is about to commit: still a candidate, no
-    /// block withheld for a cause at or after its P, within its start
+    /// block withheld for a cause at or after its start, within its start
     /// bound.
     fn about_to_commit(&self, v: &LeaderView, n: &Voter, b: &Baseline) -> bool {
-        let p = b.at_index.next_multiple_of(PAGE);
+        let p = start(v, b);
         // Readiness does not move P: a named replica not ready at P holds
         // its degraded blocks as usual.
         candidate_unready(v, n)
@@ -638,7 +653,7 @@ fn candidate_unready(v: &LeaderView, a: &Voter) -> bool {
     let Some(b) = v.baseline.filter(|b| b.replica == a.id) else {
         return true;
     };
-    let p = b.at_index.next_multiple_of(PAGE);
+    let p = start(v, b);
     let b_k = v.timing.block;
     let passed_over = lapsed(v, a, p) || withheld_from(own, p / b_k);
     if !passed_over {
@@ -650,13 +665,24 @@ fn candidate_unready(v: &LeaderView, a: &Voter) -> bool {
     applied && clean && own.processed.is_some_and(|k| (k + 1) * b_k >= p + PAGE)
 }
 
-/// The start bound of the replica `n` named from P: lapsed once an audio
-/// replica E counts reported a processed index past P plus one page plus
-/// `D + w` plus L while no report shows `n` committing at or after P.
-/// It does not lapse while nothing is to be written: a named replica
-/// commits nothing then, and neither would any other named instead.
+/// Where the replica `b` names is to start committing: P, the first page
+/// boundary at or after its index, or the first one after this leader saw
+/// an output to write, if that is later. Until then the replica had
+/// nothing to commit.
+fn start(v: &LeaderView, b: &Baseline) -> u64 {
+    b.at_index
+        .max(v.writable_from.unwrap_or(0))
+        .next_multiple_of(PAGE)
+}
+
+/// The start bound of the replica `n` named, from its [`start`] `p`:
+/// lapsed once an audio replica E counts reported a processed index past
+/// `p` plus one page plus `D + w` plus L while no report shows `n`
+/// committing at or after `p`. It does not lapse while nothing is to be
+/// written: a named replica commits nothing then, and neither would any
+/// other named instead.
 fn lapsed(v: &LeaderView, n: &Voter, p: u64) -> bool {
-    if v.nothing_to_write {
+    if v.writable_from.is_none() {
         return false;
     }
     let t = v.timing;
@@ -743,6 +769,7 @@ mod tests {
         pages: PageBook,
         timing: Timing,
         target: Option<&'static str>,
+        writable_from: Option<u64>,
     }
 
     impl Fixture {
@@ -755,6 +782,7 @@ mod tests {
                 pages: PageBook::default(),
                 timing: Timing::defaults(B),
                 target: None,
+                writable_from: Some(0),
             }
         }
 
@@ -781,7 +809,7 @@ mod tests {
                 floor: index_at(7_000_000),
                 rank: &rank,
                 target: self.target,
-                nothing_to_write: false,
+                writable_from: self.writable_from,
             };
             leader.decide(&v, Instant::now())
         }
@@ -836,6 +864,46 @@ mod tests {
             Some(a(0)),
             "excluded"
         );
+    }
+
+    /// With every output disabled the baseline's P is long past. Its start
+    /// bound counts from where the leader saw an output enabled, or a
+    /// leader elected since first looked, and a baseline that then starts
+    /// no commit is still passed over.
+    #[tokio::test(start_paused = true)]
+    async fn the_start_bound_counts_from_the_enable_of_an_output() {
+        let k = 1_000_000;
+        let mut f = Fixture::new(vec![
+            (a(0), false, own(ReplicaState::Withdrawn, k)),
+            (a(1), false, own(ReplicaState::Withdrawn, k)),
+        ]);
+        f.baseline = Some(Baseline {
+            replica: a(1),
+            order: Vec::new(),
+            at_index: 1000 * B,
+            key: None,
+            versions: None,
+        });
+        let mut old = Leader::default();
+        f.writable_from = old.writable(true, k * B);
+        assert_eq!(named(&f.decide(&mut old)), None, "nothing to write");
+        let mut new = Leader::default();
+        new.writable(false, B);
+        new.step_down();
+        for (leader, seen) in [(&mut old, k + 100), (&mut new, k + 5000)] {
+            f.writable_from = leader.writable(false, seen * B);
+            f.owns[0].2.processed = Some(seen);
+            assert_eq!(named(&f.decide(leader)), None, "seen at {seen}");
+            let bound = (seen * B).next_multiple_of(PAGE)
+                + PAGE
+                + index_at(18_000_000)
+                + index_at(7_000_000);
+            f.writable_from = leader.writable(false, bound);
+            f.owns[0].2.processed = Some(bound / B - 1);
+            assert_eq!(named(&f.decide(leader)), None, "within the bound");
+            f.owns[0].2.processed = Some(bound / B + 1);
+            assert_eq!(named(&f.decide(leader)), Some(a(0)), "past the bound");
+        }
     }
 
     /// A new leader names no other while the named replica is a candidate

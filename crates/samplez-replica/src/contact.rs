@@ -3575,6 +3575,9 @@ impl Contact {
         let mut decided = st
             .decider
             .decide(&audio, baseline.as_ref(), None, &leader_log, &t, now);
+        // Its engine follows the log, so these are the log's outputs.
+        let nothing_to_write = !st.enabled.is_empty() && !st.enabled.contains(&true);
+        let writable_from = st.leader.writable(nothing_to_write, index_at(tai));
         let view = LeaderView {
             contradicting: &decided.contradicting,
             audio: audio_ids
@@ -3597,8 +3600,7 @@ impl Contact {
             floor,
             rank: &rank,
             target: target.as_deref(),
-            // Its engine follows the log, so these are the log's outputs.
-            nothing_to_write: !st.enabled.is_empty() && !st.enabled.contains(&true),
+            writable_from,
         };
         let mut out = st.leader.decide(&view, now);
         // Re-decisions follow a rename at once: the entries the new
