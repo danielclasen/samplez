@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.4](https://github.com/danielclasen/samplez/compare/v0.31.3...v0.31.4) (2026-12-26)
+
+
+### Bug Fixes
+
+* **nmos:** take a flow whose lookup is slow as absent ([#244](https://github.com/danielclasen/samplez/issues/244)) ([8bbdfca](https://github.com/danielclasen/samplez/commit/8bbdfca2c2877670cb56e3d1c3ae5d52575e3c39))
+
 ## [0.31.3](https://github.com/danielclasen/samplez/compare/v0.31.2...v0.31.3) (2026-12-26)
 
 
