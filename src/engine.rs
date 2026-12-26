@@ -6295,7 +6295,8 @@ impl Supervisor {
     /// Takes the outputs the RT thread released and the ones the log
     /// disabled or enabled into the status, and creates a writer for each
     /// enabled output without one, retried with a backoff while that
-    /// fails, once no entry falls due soon ([`Supervisor::handing_over`]):
+    /// fails and every [`BACKOFF_FIRST`] while another writer holds the
+    /// flow, once no entry falls due soon ([`Supervisor::handing_over`]):
     /// creating the domain's output instance and the flow can stall the
     /// supervisor.
     fn outputs(&mut self) {
@@ -6416,7 +6417,12 @@ impl Supervisor {
                     ));
                     continue;
                 }
-                Ok(Creation::Active) => "another writer is live on the flow".to_owned(),
+                Ok(Creation::Active) => {
+                    // Nothing failed: the flow is free once that writer
+                    // goes, so the wait for the next try stays short.
+                    out.backoff = BACKOFF_FIRST;
+                    "another writer is live on the flow".to_owned()
+                }
                 Ok(Creation::Raced) => {
                     s.races += 1;
                     "another writer created the flow first, or a stale flow its lookup \

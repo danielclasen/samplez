@@ -134,7 +134,7 @@ Each sets an absolute target, so an entry applied again once its ramp
 has ended changes nothing; applied again while it ramps, it starts the
 ramp over from where it is, except a `Tone` entry, which leaves a running
 ramp alone. An enabled output whose flow another writer holds reports it
-in its status and retries the creation.
+in its status and retries the creation once a second.
 
 A standalone engine (`Engine::start`) keeps its own log: `set_gain`,
 `set_gain_fade`, `route`, `detach`, `set_output_enabled`, `set_strip`,

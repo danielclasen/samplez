@@ -929,8 +929,9 @@ fn foreign_writer() {
         MARGIN,
     );
     let (engine, rx) = start(cfg);
-    wait_for(5 * SECOND, "a retry", || {
-        engine.status().outputs[0].attempts >= 2
+    // One try a second: on a doubling wait the fifth takes 15 s.
+    wait_for(10 * SECOND, "a retry a second", || {
+        engine.status().outputs[0].attempts >= 5
     });
     let out = &engine.status().outputs[0];
     assert!(!out.realised);
