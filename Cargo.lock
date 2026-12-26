@@ -2149,7 +2149,7 @@ dependencies = [
 
 [[package]]
 name = "samplez"
-version = "0.31.3"
+version = "0.31.4"
 dependencies = [
  "gungraun",
  "libc",
@@ -2164,7 +2164,7 @@ dependencies = [
 
 [[package]]
 name = "samplez-dsp"
-version = "0.31.3"
+version = "0.31.4"
 dependencies = [
  "gungraun",
  "libm",
@@ -2174,7 +2174,7 @@ dependencies = [
 
 [[package]]
 name = "samplez-mxl"
-version = "0.31.3"
+version = "0.31.4"
 dependencies = [
  "gungraun",
  "mxl",
@@ -2184,7 +2184,7 @@ dependencies = [
 
 [[package]]
 name = "samplez-nmos"
-version = "0.31.3"
+version = "0.31.4"
 dependencies = [
  "axum",
  "futures-util",
@@ -2204,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "samplez-replica"
-version = "0.31.3"
+version = "0.31.4"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2231,7 +2231,7 @@ dependencies = [
 
 [[package]]
 name = "samplez-service"
-version = "0.31.3"
+version = "0.31.4"
 dependencies = [
  "axum",
  "base64 0.23.1",
