@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.2](https://github.com/danielclasen/samplez/compare/v0.31.1...v0.31.2) (2026-12-26)
+
+
+### Bug Fixes
+
+* **deps:** update rust crates ([#239](https://github.com/danielclasen/samplez/issues/239)) ([1617b61](https://github.com/danielclasen/samplez/commit/1617b61c8f82c5d6a0cf4b85b58fac852f925af9))
+
 ## [0.31.1](https://github.com/danielclasen/samplez/compare/v0.31.0...v0.31.1) (2026-12-24)
 
 
