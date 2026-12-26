@@ -123,8 +123,10 @@ impl fmt::Display for Fail {
 /// router, never on a real-time thread.
 pub trait Connections: Send + Sync + 'static {
     /// What the port's domain holds for `flow`, for the check of a
-    /// receiver's staged flow against its caps. A PATCH that waits longer
-    /// than [`crate::RESOLVE_TIMEOUT`] for it is refused with 500.
+    /// receiver's staged flow against its caps. After
+    /// [`crate::RESOLVE_TIMEOUT`] the call is dropped and the flow counts
+    /// as [`FlowSeen::Absent`]; a lookup that has to finish runs on a task
+    /// of its own.
     fn resolve(&self, port: Port, flow: Uuid) -> BoxFuture<'_, Result<FlowSeen, Reject>>;
 
     /// How long before a scheduled activation time `apply` has to be

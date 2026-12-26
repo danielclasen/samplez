@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+futures-util = { version = "=0.3.34", default-features = false, features = ["alloc"] }
 hickory-resolver = "=0.26.4"
 libc = "=0.2.191"
 mdns-sd = { version = "=0.22.1", default-features = false }

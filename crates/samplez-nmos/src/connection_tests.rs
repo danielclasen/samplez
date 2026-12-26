@@ -910,7 +910,7 @@ async fn an_immediate_activation_time_is_read_after_the_check() {
     impl Connections for Slow {
         fn resolve(&self, _: Port, _: Uuid) -> BoxFuture<'_, Result<FlowSeen, Reject>> {
             Box::pin(async {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 Ok(FlowSeen::Absent)
             })
         }
@@ -937,7 +937,7 @@ async fn an_immediate_activation_time_is_read_after_the_check() {
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(
         v["activation"]["activation_time"],
-        json!(start.after(Duration::from_secs(1)).to_string())
+        json!(start.after(Duration::from_millis(100)).to_string())
     );
 }
 
@@ -964,7 +964,7 @@ async fn a_scheduled_activation_rechecked_at_its_time_can_fail() {
     let r = receiver(&n, 0);
     let body = json!({
         "transport_params": [{ "mxl_flow_id": OTHER }],
-        "activation": { "mode": "activate_scheduled_relative", "requested_time": "0:50000000" },
+        "activation": { "mode": "activate_scheduled_relative", "requested_time": "0:500000000" },
     });
     assert_eq!(
         patch(&n, "receivers", &r, body).await.0,
@@ -979,7 +979,7 @@ async fn a_scheduled_activation_rechecked_at_its_time_can_fail() {
             float32: true,
         },
     );
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     let a = active(&n, "receivers", &r).await;
     assert_eq!(
         (a["master_enable"].clone(), leg(&a)["mxl_flow_id"].clone()),
@@ -1634,34 +1634,34 @@ async fn a_slow_check_holds_other_patches_back() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_stuck_check_times_out_and_holds_back_its_port_only() {
-    struct Stuck;
-    impl Connections for Stuck {
-        fn resolve(&self, _: Port, _: Uuid) -> BoxFuture<'_, Result<FlowSeen, Reject>> {
-            Box::pin(std::future::pending())
-        }
-        fn lead(&self) -> Duration {
-            Duration::ZERO
-        }
-        fn apply(
-            &self,
-            _: Port,
-            _: Active,
-            _: Option<Tai>,
-            _: u64,
-        ) -> BoxFuture<'_, Result<(), Fail>> {
-            Box::pin(async { Ok(()) })
-        }
+/// A product whose flow lookups never answer.
+struct Stuck;
+impl Connections for Stuck {
+    fn resolve(&self, _: Port, _: Uuid) -> BoxFuture<'_, Result<FlowSeen, Reject>> {
+        Box::pin(std::future::pending())
     }
-    let n = Nmos::new(
+    fn lead(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn apply(&self, _: Port, _: Active, _: Option<Tai>, _: u64) -> BoxFuture<'_, Result<(), Fail>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn stuck() -> Nmos {
+    Nmos::new(
         model(),
         config(),
         Arc::new(Stuck),
         &NoStore,
         Paused::default(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stuck_check_takes_the_flow_as_absent_and_holds_back_its_port_only() {
+    let n = stuck();
     let (r0, r1) = (receiver(&n, 0), receiver(&n, 1));
     let start = Instant::now();
     let stuck = patch(
@@ -1678,16 +1678,88 @@ async fn a_stuck_check_times_out_and_holds_back_its_port_only() {
     let ((status, v), ((other, _), quick)) = both.await.expect("a PATCH never answered");
     assert_eq!(other, StatusCode::OK);
     assert_eq!(quick, Duration::ZERO);
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
-    assert_eq!(v["code"], 500);
-    assert!(
-        v["error"].as_str().unwrap().contains("did not resolve"),
-        "{v}"
-    );
+    assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(start.elapsed(), RESOLVE_TIMEOUT);
     assert_eq!(
         leg(&staged(&n, "receivers", &r0).await)["mxl_flow_id"],
-        json!(IN_FLOW)
+        json!(OTHER)
+    );
+}
+
+/// A controller may give a request 1 s: a PATCH that stages a flow and
+/// activates it looks it up once, and the items of a bulk request do not
+/// wait for each other's lookups.
+#[tokio::test(start_paused = true)]
+async fn a_request_waits_for_one_stuck_check() {
+    let n = stuck();
+    let (r0, r1) = (receiver(&n, 0), receiver(&n, 1));
+    let params = |flow| {
+        json!({
+            "master_enable": true,
+            "transport_params": [{ "mxl_flow_id": flow }],
+            "activation": { "mode": "activate_immediate" },
+        })
+    };
+    let start = Instant::now();
+    let (status, v) = patch(&n, "receivers", &r0, params(OTHER)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(start.elapsed(), RESOLVE_TIMEOUT);
+    assert_eq!(
+        leg(&active(&n, "receivers", &r0).await)["mxl_flow_id"],
+        json!(OTHER)
+    );
+
+    let start = Instant::now();
+    let items = json!([
+        { "id": r0, "params": params(THIRD) },
+        { "id": r1, "params": params(THIRD) },
+    ]);
+    let (status, _, v) = call(&n, "POST", &format!("{C}/bulk/receivers"), Some(items)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!([{ "id": r0, "code": 200 }, { "id": r1, "code": 200 }])
+    );
+    assert_eq!(start.elapsed(), RESOLVE_TIMEOUT);
+}
+
+/// A slow lookup does not hold a scheduled activation back past its time.
+#[tokio::test(start_paused = true)]
+async fn a_scheduled_activation_fires_on_time_past_a_stuck_check() {
+    let n = stuck();
+    let r = receiver(&n, 0);
+    let body = json!({
+        "transport_params": [{ "mxl_flow_id": OTHER }],
+        "activation": { "mode": "activate_scheduled_relative", "requested_time": "1:0" },
+    });
+    assert_eq!(
+        patch(&n, "receivers", &r, body).await.0,
+        StatusCode::ACCEPTED
+    );
+    let shows = async || leg(&active(&n, "receivers", &r).await)["mxl_flow_id"].clone();
+    tokio::time::sleep(Duration::from_millis(990)).await;
+    assert_eq!(shows().await, json!(IN_FLOW));
+    tokio::time::sleep(Duration::from_millis(11)).await;
+    assert_eq!(shows().await, json!(OTHER));
+    assert_eq!(n.status().ports[1].applied, Applied::Applied);
+}
+
+/// Items of one bulk request for the same port take effect in their order.
+#[tokio::test(start_paused = true)]
+async fn a_later_bulk_item_for_a_port_wins() {
+    let n = stuck();
+    let r = receiver(&n, 0);
+    let item =
+        |flow| json!({ "id": r, "params": { "transport_params": [{ "mxl_flow_id": flow }] } });
+    // More than `join_all` polls in place.
+    let mut items = vec![item(OTHER); 40];
+    items.push(item(THIRD));
+    let items = json!(items);
+    let (status, _, v) = call(&n, "POST", &format!("{C}/bulk/receivers"), Some(items)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        leg(&staged(&n, "receivers", &r).await)["mxl_flow_id"],
+        json!(THIRD)
     );
 }
 

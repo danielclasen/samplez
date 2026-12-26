@@ -2187,6 +2187,7 @@ name = "samplez-nmos"
 version = "0.31.3"
 dependencies = [
  "axum",
+ "futures-util",
  "hickory-resolver",
  "jsonschema",
  "libc",

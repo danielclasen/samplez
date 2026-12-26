@@ -597,6 +597,11 @@ links no libmxl and runs on the product's non-RT runtime.
 
 - IS-04 v1.3 (Node API and registration) and IS-05 v1.2 (single and bulk)
   only. `PUT /receivers/{id}/target` answers 501.
+- A receiver takes a flow its domain does not hold and reads silence
+  until it appears; a flow that is there and does not fit the receiver is
+  a 400. One `Connections::resolve` has not found within
+  `RESOLVE_TIMEOUT` (250 ms) counts as absent. The items of a `/bulk`
+  request are checked at the same time.
 - `/active` is written when an activation fires. Each port hands its
   activations to `Connections::apply` one at a time and in order: an
   immediate one once `/active` shows it, a scheduled one
