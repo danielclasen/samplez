@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.3](https://github.com/danielclasen/samplez/compare/v0.31.2...v0.31.3) (2026-12-26)
+
+
+### Bug Fixes
+
+* **engine:** retry an output held by another writer every second ([#241](https://github.com/danielclasen/samplez/issues/241)) ([3ea88ba](https://github.com/danielclasen/samplez/commit/3ea88ba43549dd3a58437a7c22e6d7c285b9fda1))
+
 ## [0.31.2](https://github.com/danielclasen/samplez/compare/v0.31.1...v0.31.2) (2026-12-26)
 
 
