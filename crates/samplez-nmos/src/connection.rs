@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
+use futures_util::future::join_all;
 use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
@@ -31,8 +32,9 @@ use crate::tai::Tai;
 use crate::{Inner, State};
 
 /// How long the product's [`crate::Connections::resolve`] may take before
-/// the PATCH that asked is refused with 500.
-pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
+/// the flow counts as absent: well under the 1 s a controller may give a
+/// staging request.
+pub const RESOLVE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// How long a read of `/staged` or `/active` waits for a scheduled
 /// activation that is due but not written yet.
@@ -582,21 +584,16 @@ fn activation(v: &Value) -> Result<Option<Mode>, (StatusCode, String)> {
 type Refused = (StatusCode, String);
 
 /// Checks a flow the receiver would read against its caps. An absent flow
-/// passes: the receiver reads silence until it appears. A flow that does
-/// not fit is a 400, a product that does not answer within
-/// [`RESOLVE_TIMEOUT`] a 500.
+/// passes: the receiver reads silence until it appears. So does one the
+/// product has not found within [`RESOLVE_TIMEOUT`]. A flow that does not
+/// fit is a 400.
 async fn check_flow(inner: &Inner, port: Port, flow: Uuid) -> Result<(), Refused> {
     let Port::Receiver(i) = port else {
         return Ok(());
     };
     let seen = match tokio::time::timeout(RESOLVE_TIMEOUT, inner.conns.resolve(port, flow)).await {
         Ok(seen) => seen.or_else(|r| bad(r.0))?,
-        Err(_) => {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("the product did not resolve flow {flow} within {RESOLVE_TIMEOUT:?}"),
-            ));
-        }
+        Err(_) => FlowSeen::Absent,
     };
     match seen {
         FlowSeen::Absent => Ok(()),
@@ -626,8 +623,13 @@ async fn check_flow(inner: &Inner, port: Port, flow: Uuid) -> Result<(), Refused
 }
 
 /// What activating `staged` makes active, every `auto` resolved, or why it
-/// cannot be applied.
-async fn target(inner: &Inner, port: Port, staged: &Staged) -> Result<Active, Refused> {
+/// cannot be applied. The flow `checked` has been checked already.
+async fn target(
+    inner: &Inner,
+    port: Port,
+    staged: &Staged,
+    checked: Option<Uuid>,
+) -> Result<Active, Refused> {
     let (domain, flow) = inner.own(port);
     let active = Active {
         master_enable: staged.master_enable,
@@ -639,7 +641,9 @@ async fn target(inner: &Inner, port: Port, staged: &Staged) -> Result<Active, Re
         let (Some(_), Some(f)) = (active.domain, active.flow) else {
             return bad("master_enable needs an mxl_domain_id and an mxl_flow_id");
         };
-        check_flow(inner, port, f).await?;
+        if checked != Some(f) {
+            check_flow(inner, port, f).await?;
+        }
     }
     Ok(active)
 }
@@ -669,10 +673,12 @@ pub(crate) async fn patch(inner: &Arc<Inner>, port: Port, body: Value) -> Patche
     if let Some(d) = req.domain {
         staged.domain = d;
     }
+    let mut checked = None;
     if let Some(f) = req.flow {
         staged.flow = f;
         if let Param::Id(id) = f {
             check_flow(inner, port, id).await?;
+            checked = Some(id);
         }
     }
     match req.activation {
@@ -706,7 +712,7 @@ pub(crate) async fn patch(inner: &Arc<Inner>, port: Port, body: Value) -> Patche
             Ok((StatusCode::OK, staged_json(port, &staged)))
         }
         Some(Some((IMMEDIATE, _))) => {
-            let active = target(inner, port, &staged).await?;
+            let active = target(inner, port, &staged, checked).await?;
             let now = inner.clock.now();
             let activation = Activation {
                 mode: Some(IMMEDIATE),
@@ -731,7 +737,7 @@ pub(crate) async fn patch(inner: &Arc<Inner>, port: Port, body: Value) -> Patche
             Ok((StatusCode::OK, staged_json(port, &response)))
         }
         Some(Some((mode, requested))) => {
-            target(inner, port, &staged).await?;
+            target(inner, port, &staged, checked).await?;
             let Some(requested) = requested else {
                 return bad("a scheduled activation needs a requested_time");
             };
@@ -907,9 +913,14 @@ fn settle(inner: &Inner, port: Port, generation: u64, result: Result<(), String>
 /// `/active` at `at`.
 async fn scheduled(inner: Arc<Inner>, port: Port, id: u64, at: Tai) {
     let lead = inner.conns.lead();
-    sleep_until(&inner, at, lead).await;
+    // The flow check may take that long, and the activation is not to wait
+    // for it.
+    sleep_until(&inner, at, lead.saturating_add(RESOLVE_TIMEOUT)).await;
     let staged = inner.lock().port(port).staged.clone();
-    let target = target(&inner, port, &staged).await.map_err(|(_, m)| m);
+    let target = target(&inner, port, &staged, None)
+        .await
+        .map_err(|(_, m)| m);
+    sleep_until(&inner, at, lead).await;
     // A target that no longer checks out is written as it would be and
     // then failed below, so `/active` shows what was asked for. With
     // shared versions it goes to the product disabled, so the failure is
@@ -1040,8 +1051,9 @@ async fn bulk(inner: &Arc<Inner>, kind: &str, body: &[u8]) -> Response {
             "each item needs exactly an id and params",
         );
     }
-    let mut out = Vec::new();
-    for item in items {
+    // All at once, so slow flow checks do not add up: `patch` takes the
+    // items of one port in their order.
+    let out = join_all(items.into_iter().map(async |item| {
         let id = item["id"].as_str().unwrap_or_default().to_owned();
         let mut r = Map::new();
         r.insert("id".into(), json!(id));
@@ -1059,8 +1071,9 @@ async fn bulk(inner: &Arc<Inner>, kind: &str, body: &[u8]) -> Response {
                 r.insert("debug".into(), Value::Null);
             }
         }
-        out.push(Value::Object(r));
-    }
+        Value::Object(r)
+    }))
+    .await;
     ok(&Value::Array(out))
 }
 
