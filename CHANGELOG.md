@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.6](https://github.com/danielclasen/samplez/compare/v0.31.5...v0.31.6) (2026-12-27)
+
+
+### Bug Fixes
+
+* **replica:** hold a restarted replica until its log caught up ([#249](https://github.com/danielclasen/samplez/issues/249)) ([d5893fa](https://github.com/danielclasen/samplez/commit/d5893fadeed2c0c8fc606999fd25ac0854755d87))
+
 ## [0.31.5](https://github.com/danielclasen/samplez/compare/v0.31.4...v0.31.5) (2026-12-27)
 
 
