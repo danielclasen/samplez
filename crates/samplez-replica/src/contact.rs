@@ -741,7 +741,8 @@ struct State {
     catching_up: bool,
     /// The committed index the first voter report named while catching
     /// up: the entries up to it were written before the replica could take
-    /// them, whatever lead each was stamped with.
+    /// them, whatever lead each was stamped with. A start is held until it
+    /// is applied.
     catch_up_to: Option<u64>,
     /// The entries not applied yet that this log took past their apply
     /// deadline while catching up, by log index.
@@ -1143,8 +1144,8 @@ pub enum StartHold {
     ClockUnverified,
     /// The horizon holds it ([`crate::horizon`]).
     HorizonHeld,
-    /// Its log has applied below the index its restart, or the commit it
-    /// knows, needs.
+    /// Its log has applied below the index its restart, the commit it
+    /// knows or the one the first voter reported needs.
     Applying { applied: u64, needed: u64 },
     /// Its engine core is being rebuilt from product state.
     Rebuilding,
@@ -3125,6 +3126,11 @@ impl Contact {
         };
         let rebuilding = self.fold_late(st) || rebuilding;
         let applied = self.log.applied();
+        // `known_committed` only names entries this log holds: a restarted
+        // replica's own log may still name it the baseline while the set
+        // went on without it. A first voter that lags names less than the
+        // set has committed.
+        let needed = st.known_committed.max(st.catch_up_to.unwrap_or(0));
         let hold = if held && !st.verifier.verified() {
             Some(StartHold::ClockUnverified)
         } else if held {
@@ -3133,11 +3139,8 @@ impl Contact {
             Some(StartHold::Applying { applied, needed })
         } else if rebuilding {
             Some(StartHold::Rebuilding)
-        } else if applied < st.known_committed {
-            Some(StartHold::Applying {
-                applied,
-                needed: st.known_committed,
-            })
+        } else if applied < needed {
+            Some(StartHold::Applying { applied, needed })
         } else if !st.generation_ready {
             Some(StartHold::GenerationPending)
         } else if st.own.processed.is_none() {
@@ -3157,7 +3160,7 @@ impl Contact {
         for page in due {
             life.verdict(page, &st.own, &st.realised, audio.as_ref());
         }
-        let ready = applied >= st.known_committed && st.generation_ready && !rebuilding;
+        let ready = applied >= needed && st.generation_ready && !rebuilding;
         let baseline = self.log.baseline();
         let t = self.timing;
         let fresh = t.contact_window + t.hold;

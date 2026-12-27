@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use harness::{BLOCK, Options, Set, raft_config};
-use samplez_replica::contact::Timing;
-use samplez_replica::entry::NodeId;
+use samplez_replica::contact::{StartHold, Timing};
+use samplez_replica::entry::{Body, NodeId};
 use samplez_replica::membership::{Slot, Voters, node_id, slot_of};
 use samplez_replica::state::ReplicaState;
 use tokio::time::{Instant, sleep};
@@ -171,4 +171,75 @@ async fn a_replica_rejoining_on_an_empty_volume_is_promoted_while_contact_runs()
     })
     .await;
     all_committing(&set, "rejoined").await;
+}
+
+/// The baseline stops, the set names another and appends an entry the
+/// stopped one lacks. Started again on its volume, whose log still names
+/// it, and heard and hearing before an append reaches it, it commits
+/// nothing, also while a stall has both others withdrawn, when their
+/// withheld blocks are its evidence to commit through.
+#[tokio::test(start_paused = true)]
+async fn a_returning_baseline_commits_nothing_before_its_log_caught_up() {
+    let mut set = Set::start(Options {
+        ids: Some(vec![a(0), a(1), a(2)]),
+        contact: Some(Timing::defaults(BLOCK)),
+        outputs: 1,
+        ..Options::default()
+    })
+    .await;
+    all_committing(&set, "started").await;
+    let named = |set: &Set, id: NodeId| {
+        (set.replica(id).store())
+            .with_state(|sm| sm.baseline.clone())
+            .map(|b| b.replica)
+    };
+    let old = named(&set, a(0)).expect("a baseline");
+    set.crash(old).await;
+    let rest: Vec<NodeId> = set.running().collect();
+    until("another baseline", bound(), || {
+        rest.iter()
+            .all(|&id| named(&set, id).is_some_and(|b| b != old))
+    })
+    .await;
+    all_committing(&set, "without the old baseline").await;
+    let leader = set.leader().await;
+    (set.replica(leader))
+        .append(Body::InputDown {
+            slot: 0,
+            at_index: 0,
+        })
+        .expect("an entry");
+    sleep(Duration::from_millis(500)).await;
+    for &id in &rest {
+        set.net.cut_raft(old, id);
+    }
+    set.on_start(old, |fake| fake.lock().digest_unresolved = true);
+    set.restart(old).await;
+    let from = set.audio(old).due().unwrap();
+    for _ in 0..500 {
+        if set.audio(old).due().unwrap() < from + 100 {
+            for &id in &rest {
+                set.audio(id).overrun(1);
+            }
+        }
+        sleep(Duration::from_millis(1)).await;
+    }
+    let to = set.audio(old).due().unwrap();
+    let writes = set.audio(old).writes(0);
+    let written = (from * BLOCK..to * BLOCK)
+        .filter(|&i| writes.has(i))
+        .count();
+    assert_eq!(
+        written, 0,
+        "samples committed with its log behind the set's"
+    );
+    let contact = set.replica(old).contact_metrics().unwrap();
+    assert!(contact.in_contact, "no reports reached it");
+    assert!(
+        matches!(contact.start_hold, Some(StartHold::Applying { .. })),
+        "held by {:?}",
+        contact.start_hold
+    );
+    set.net.heal();
+    all_committing(&set, "caught up").await;
 }

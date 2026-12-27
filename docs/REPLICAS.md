@@ -59,7 +59,8 @@ ready.
 
 An audio replica leaves `starting` once, in this order, its clock is
 verified, the horizon does not hold it, its log has applied what its
-restart and the commit it knows need, its engine core is rebuilt from
+restart, the commit it knows and the commit the first voter to reach it
+reported need, its engine core is rebuilt from
 product state, the engine's pending generation is built, and the engine
 has processed a block. `samplez_replica_start_held{reason}` reads 1
 under the first of these that fails (`clock_unverified`, `horizon_held`,
