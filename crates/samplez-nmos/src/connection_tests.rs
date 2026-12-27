@@ -1174,7 +1174,7 @@ async fn a_scheduled_activation_failing_its_check_reaches_the_product_disabled()
     let r = receiver(&n, 0);
     let body = json!({
         "transport_params": [{ "mxl_flow_id": OTHER }],
-        "activation": { "mode": "activate_scheduled_relative", "requested_time": "0:50000000" },
+        "activation": { "mode": "activate_scheduled_relative", "requested_time": "0:500000000" },
     });
     assert_eq!(
         patch(&n, "receivers", &r, body).await.0,
@@ -1188,7 +1188,7 @@ async fn a_scheduled_activation_failing_its_check_reaches_the_product_disabled()
             float32: true,
         },
     );
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     let calls = fake.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1, "{calls:?}");
     let (port, asked, at, _, generation) = calls[0].clone();
@@ -1741,6 +1741,26 @@ async fn a_scheduled_activation_fires_on_time_past_a_stuck_check() {
     assert_eq!(shows().await, json!(IN_FLOW));
     tokio::time::sleep(Duration::from_millis(11)).await;
     assert_eq!(shows().await, json!(OTHER));
+    assert_eq!(n.status().ports[1].applied, Applied::Applied);
+}
+
+/// An activation due sooner than a lookup may take does not wait for a
+/// second one after the PATCH's.
+#[tokio::test(start_paused = true)]
+async fn a_near_scheduled_activation_fires_on_time_past_a_stuck_check() {
+    let n = stuck();
+    let r = receiver(&n, 0);
+    let body = json!({
+        "transport_params": [{ "mxl_flow_id": OTHER }],
+        "activation": { "mode": "activate_scheduled_relative", "requested_time": "0:100000000" },
+    });
+    assert_eq!(
+        patch(&n, "receivers", &r, body).await.0,
+        StatusCode::ACCEPTED
+    );
+    tokio::time::sleep(Duration::from_millis(101)).await;
+    let a = active(&n, "receivers", &r).await;
+    assert_eq!(leg(&a)["mxl_flow_id"], json!(OTHER));
     assert_eq!(n.status().ports[1].applied, Applied::Applied);
 }
 

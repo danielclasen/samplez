@@ -914,10 +914,15 @@ fn settle(inner: &Inner, port: Port, generation: u64, result: Result<(), String>
 async fn scheduled(inner: Arc<Inner>, port: Port, id: u64, at: Tai) {
     let lead = inner.conns.lead();
     // The flow check may take that long, and the activation is not to wait
-    // for it.
-    sleep_until(&inner, at, lead.saturating_add(RESOLVE_TIMEOUT)).await;
+    // for it. One due before that was checked as it was staged just now.
+    let waited = sleep_until(&inner, at, lead.saturating_add(RESOLVE_TIMEOUT)).await;
     let staged = inner.lock().port(port).staged.clone();
-    let target = target(&inner, port, &staged, None)
+    let checked = if waited {
+        None
+    } else {
+        staged.flow.resolve(inner.own(port).1)
+    };
+    let target = target(&inner, port, &staged, checked)
         .await
         .map_err(|(_, m)| m);
     sleep_until(&inner, at, lead).await;
@@ -1026,12 +1031,15 @@ async fn fired(inner: &Inner, port: Port) {
     }
 }
 
-/// Sleeps until `lead` before `at` on the node's TAI clock.
-async fn sleep_until(inner: &Inner, at: Tai, lead: Duration) {
+/// Sleeps until `lead` before `at` on the node's TAI clock; false when that
+/// has passed.
+async fn sleep_until(inner: &Inner, at: Tai, lead: Duration) -> bool {
     let wait = at.since(inner.clock.now()).saturating_sub(lead);
-    if !wait.is_zero() {
-        tokio::time::sleep(wait).await;
+    if wait.is_zero() {
+        return false;
     }
+    tokio::time::sleep(wait).await;
+    true
 }
 
 async fn bulk(inner: &Arc<Inner>, kind: &str, body: &[u8]) -> Response {

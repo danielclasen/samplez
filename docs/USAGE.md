@@ -630,7 +630,9 @@ instance on its peers' `/active`. A sender's Source and Flow and a
 receiver's caps carry the port's version, the Node and the Device the
 latest of all. A failed apply shows the replicated connection in
 `/active` again, and a scheduled activation that no longer checks out at
-its time goes to the product with `master_enable` false. `/staged` and
+its time goes to the product with `master_enable` false; one due within
+`Connections::lead` plus `RESOLVE_TIMEOUT` is checked only as it is
+staged. `/staged` and
 pending scheduled activations are each instance's own, so a controller
 stages and activates a port on one instance. With shared versions, the
 serving instance's `/active` can briefly step back to the activation last

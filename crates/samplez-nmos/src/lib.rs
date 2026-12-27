@@ -248,7 +248,9 @@ impl Nmos {
     /// apply of a scheduled activation runs [`Connections::lead`] before
     /// its time, so instances can show its `activation_time` before it
     /// comes. A scheduled activation that no longer checks out at its time
-    /// goes to the product with `master_enable` false. A failed apply
+    /// goes to the product with `master_enable` false; one due within
+    /// [`Connections::lead`] plus [`RESOLVE_TIMEOUT`] is checked only as
+    /// it is staged. A failed apply
     /// shows the replicated connection in `/active` again. `/staged` and
     /// pending scheduled activations are each instance's own, so a
     /// controller stages and activates a port on one instance. A product
