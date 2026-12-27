@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.5](https://github.com/danielclasen/samplez/compare/v0.31.4...v0.31.5) (2026-12-27)
+
+
+### Bug Fixes
+
+* **nmos:** look a flow up once for an activation due soon ([#246](https://github.com/danielclasen/samplez/issues/246)) ([8a98b97](https://github.com/danielclasen/samplez/commit/8a98b97bcb363a6cc8f3e16901d4ecd04080ba5c))
+
 ## [0.31.4](https://github.com/danielclasen/samplez/compare/v0.31.3...v0.31.4) (2026-12-26)
 
 
