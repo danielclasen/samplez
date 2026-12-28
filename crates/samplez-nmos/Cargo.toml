@@ -27,7 +27,7 @@ uuid = { version = "=1.29.3", features = ["serde", "v5"] }
 jsonschema = { version = "=0.66.1", default-features = false }
 tokio = { version = "=1.54.2", features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "test-util", "time"] }
 tower = { version = "=0.5.3", features = ["util"] }
-tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std"] }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["fmt", "std"] }
 
 # Validates the served documents against the AMWA schemas, which
 # tests/fetch-specs.sh checks out first: `cargo test --workspace` leaves
