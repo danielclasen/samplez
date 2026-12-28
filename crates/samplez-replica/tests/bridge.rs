@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use samplez::blocks::{HEALTHY, PAGE};
+use samplez::blocks::{HEALTHY, PAGE, Standing};
 use samplez::{Config, DuckTargets, Engine, Entry, InputState, Replication, Targets};
 use samplez_dsp::{GateParams, StripParam};
 use samplez_mxl::output::{self, Creation, OutputConfig};
@@ -61,6 +61,17 @@ fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "{what} within 10 s");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Output 0 of `engine` takes its commit start. Requested until it does,
+/// as the replica's supervisor does on every tick: a block withheld for a
+/// cause, such as one skipped on a loaded machine, drops a request the
+/// output has not taken yet.
+fn start_committing(engine: &Engine) {
+    wait_for("the commit start taken", || {
+        engine.commit_from(0, 0).unwrap();
+        !matches!(engine.standing(0), Some(Standing::Idle { .. }) | None)
+    });
 }
 
 /// A replicated engine of three voters, one input whose flow nobody
@@ -137,7 +148,7 @@ fn reports_carry_every_recent_status_though_the_change_channel_overflows() {
     let (engine, audio) = bridge(&domain, 1);
     // An output commits from its commit start: before it, its blocks
     // take no status.
-    engine.commit_from(0, 0).unwrap();
+    start_committing(&engine);
     // The window: D + w + 2p at 48 kHz, one more block.
     let window = (22 * 48u64).div_ceil(B) + 1;
     // Until the engine has a status word for every block of a window and
@@ -790,12 +801,12 @@ fn a_record_raising_inputs_of_two_domains_keeps_the_lowest_slots_domain() {
 
 #[test]
 fn the_supervisor_moves_the_engines_blocks_through_the_bridge() {
-    use samplez::blocks::{Cause, Kind, Ranks, Standing};
+    use samplez::blocks::{Cause, Kind, Ranks};
     let domain = Domain::new();
     let (engine, audio) = bridge(&domain, 1 << 16);
-    engine.commit_from(0, 0).unwrap();
     audio.ranks(Ranks::flat(3));
     audio.fence(u64::MAX);
+    start_committing(&engine);
     // Nobody writes the input: every block is degraded and held at the
     // rank.
     let held = |audio: &EngineAudio| {
@@ -876,7 +887,7 @@ fn reports_carry_the_latest_page_hashes() {
         "{idle:?}"
     );
     engine.set_fence(u64::MAX).unwrap();
-    engine.commit_from(0, 0).unwrap();
+    start_committing(&engine);
     // Read as the records arrive: a block's status is gone once its slot
     // is reused.
     let blocks = |q: u64| q * PAGE / B..=((q + 1) * PAGE - 1) / B;
@@ -2634,7 +2645,7 @@ fn a_reader_open_late_on_one_replica_leaves_its_pages_to_the_verdicts() {
     // Committing, so that every block gets a status word with its digest.
     for (e, _) in &replicas {
         e.set_fence(u64::MAX).unwrap();
-        e.commit_from(0, 0).unwrap();
+        start_committing(e);
     }
     let reads = |e: &Engine, state: InputState| e.status().inputs[0].state == state;
     wait_for("every replica reads its input", || {
