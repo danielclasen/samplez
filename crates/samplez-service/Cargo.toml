@@ -26,7 +26,7 @@ sha2 = "=0.11.3"
 subtle = "=2.6.1"
 tokio = { version = "=1.54.2", features = ["macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "=0.26.6", default-features = false }
-tracing = "=0.1.44"
+tracing = "=0.1.45"
 utoipa = "=6.0.0"
 
 [dev-dependencies]
