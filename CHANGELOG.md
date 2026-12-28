@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.8](https://github.com/danielclasen/samplez/compare/v0.31.7...v0.31.8) (2026-12-28)
+
+
+### Bug Fixes
+
+* **deps:** update rust crate tracing to v0.1.45 ([#255](https://github.com/danielclasen/samplez/issues/255)) ([3ea02e1](https://github.com/danielclasen/samplez/commit/3ea02e1b7d4fd31b798b2d68f9fdc207d37dc346))
+
 ## [0.31.7](https://github.com/danielclasen/samplez/compare/v0.31.6...v0.31.7) (2026-12-28)
 
 
