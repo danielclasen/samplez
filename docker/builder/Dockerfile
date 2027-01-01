@@ -75,7 +75,7 @@ RUN curl -sSfo /tmp/rustup-init \
 # (-Zsanitizer=realtime with -Zbuild-std), and valgrind with the Gungraun
 # (formerly iai-callgrind) runner for the instruction-count benchmarks.
 # renovate: datasource=rust-version depName=rust-nightly
-ARG NIGHTLY=nightly-2026-09-20
+ARG NIGHTLY=nightly-2026-12-29
 # renovate: datasource=crate depName=gungraun-runner versioning=semver
 ARG GUNGRAUN_VERSION=0.20.1
 # renovate: datasource=deb depName=valgrind registryUrl=https://deb.debian.org/debian?suite=trixie&components=main&binaryArch=amd64 versioning=deb
