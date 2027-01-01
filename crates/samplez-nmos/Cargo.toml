@@ -13,7 +13,7 @@ axum = { version = "=0.8.9", default-features = false, features = ["http1", "tok
 futures-util = { version = "=0.3.34", default-features = false, features = ["alloc"] }
 hickory-resolver = "=0.26.4"
 libc = "=0.2.191"
-mdns-sd = { version = "=0.23.0", default-features = false }
+mdns-sd = { version = "=0.23.1", default-features = false }
 # Plain HTTP to the registry: registries advertising api_proto=https are
 # not used.
 reqwest = { version = "=0.13.5", default-features = false }
