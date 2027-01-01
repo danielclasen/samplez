@@ -11,7 +11,7 @@ ARG MXL_SHA=8f3f1096e804bfb822eb959cdf2fc23199a7d15d
 # builtin-baseline and minimum versions in libmxl's vcpkg.json, so the
 # checkout has to contain that baseline commit.
 # renovate: datasource=git-refs depName=https://github.com/microsoft/vcpkg branch=master
-ARG VCPKG_REF=e9adee4ffe1961b5fcb1376b7c330f996067612b
+ARG VCPKG_REF=744ee746b1512b32cf42e0c32c7eae990691f04b
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
