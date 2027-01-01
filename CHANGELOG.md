@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.9](https://github.com/danielclasen/samplez/compare/v0.31.8...v0.31.9) (2027-01-01)
+
+
+### Bug Fixes
+
+* **deps:** update rust crate mdns-sd to v0.23.1 ([#259](https://github.com/danielclasen/samplez/issues/259)) ([56510d7](https://github.com/danielclasen/samplez/commit/56510d76ae3af0b8b8b8dac4f204d504e9bb17b4))
+
 ## [0.31.8](https://github.com/danielclasen/samplez/compare/v0.31.7...v0.31.8) (2026-12-28)
 
 
